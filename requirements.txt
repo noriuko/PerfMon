@@ -1,0 +1,5 @@
+psutil>=6.0.0
+nvidia-ml-py>=12.560.30
+PySide6-Essentials>=6.6.0
+# Optional (for direct LibreHardwareMonitorLib.dll ring-0 CPU temps & per-core clocks; requires Administrator):
+# pythonnet>=3.0.3

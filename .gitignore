@@ -1,0 +1,29 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Logs & local runtime config
+logs/
+*.log
+*.csv
+config.json
+
+# Downloaded external binaries & third-party tools
+tools/PresentMon*.exe
+tools/lhm/
+tools/rtss/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
