@@ -347,6 +347,11 @@ class CozyPillButton(QAbstractButton):
         if self._variant == "primary":
             bg = QColor(t.accent_terracotta_hover if (self._hovered or self.isDown()) else t.accent_terracotta)
             return bg, None, QColor(t.text_on_accent)
+        if self._variant == "clay":
+            bg = QColor(t.accent_clay)
+            if self._hovered or self.isDown():
+                bg = bg.darker(112)
+            return bg, None, QColor(t.text_on_accent)
         if self._variant == "ochre_soft":
             bg = QColor(t.bg_hover if self._hovered else t.accent_ochre_soft)
             return bg, QColor(t.accent_ochre), QColor(t.accent_ochre)

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -60,10 +61,18 @@ from ..core.recorder import (
     list_recording_files,
     load_recording_file,
 )
+from ..core.stress import (
+    MAX_STRESS_SECONDS,
+    MIN_STRESS_SECONDS,
+    StressLeaderboardStore,
+    StressResult,
+    StressTestConfig,
+)
 from ..models import Severity, SpikeEvent, TelemetrySample
 from .dpi import apply_modern_window_chrome, enable_dpi_awareness
 from .hud import InGameOverlayWindow
 from .rtss_osd import RTSSOverlayController
+from .stress_runner import StressRunnerWindow
 from .tokens import CozyTheme, GAP_BENTO, get_theme, make_qfont, pick_font
 from .widgets import (
     CozyCard,
@@ -186,6 +195,9 @@ class PerformanceMonitorApp:
         self._record_lock = threading.Lock()
         self._completed_summary: Optional[RecordingSummary] = None
         self._last_record_summary: Optional[RecordingSummary] = None
+        self._stress_store = StressLeaderboardStore(Path(self.config.log_dir).resolve().parent / "stress_results.json")
+        self._active_stress_runner: Optional[StressRunnerWindow] = None
+        self._stress_owns_recording: bool = False
 
         self._queue: "queue.Queue[Tuple[TelemetrySample, Optional[SpikeEvent]]]" = queue.Queue(maxsize=32)
         self._stop_event = threading.Event()
@@ -448,6 +460,7 @@ class PerformanceMonitorApp:
             for kpi in (self._fps_kpi, self._cpu_kpi, self._gpu_kpi, self._ram_kpi):
                 self._set_pill(kpi.pill, "--", t.bg_recessed, t.text_muted)
         self._apply_full_page_theme()
+        self._refresh_stress_leaderboard()
 
     def _update_legend_styles(self) -> None:
         t = self._theme
@@ -505,9 +518,9 @@ class PerformanceMonitorApp:
         h_lay.addWidget(self._proc_lbl)
         h_lay.addStretch(1)
 
-        # Segmented Navigation (Overview | Full | Settings)
+        # Segmented Navigation (Overview | Full | Stress | Settings)
         self._nav_seg = SegmentedControl(
-            options=[("overview", "Overview"), ("full", "Full"), ("settings", "Settings")],
+            options=[("overview", "Overview"), ("full", "Full"), ("stress", "Stress"), ("settings", "Settings")],
             initial="overview",
             theme=t,
             font=self._f_sm_bold,
@@ -582,7 +595,7 @@ class PerformanceMonitorApp:
         hdr_div = self._make_divider(self.window)
         root_lay.addWidget(hdr_div)
 
-        # Page stack (Overview | Full | Settings)
+        # Page stack (Overview | Full | Stress | Settings)
         self._pages = QStackedWidget(self.window)
         root_lay.addWidget(self._pages, 1)
 
@@ -590,15 +603,19 @@ class PerformanceMonitorApp:
         self._page_overview.setObjectName("PageCanvas")
         self._page_full = QWidget(self._pages)
         self._page_full.setObjectName("PageCanvas")
+        self._page_stress = QWidget(self._pages)
+        self._page_stress.setObjectName("PageCanvas")
         self._page_settings = QWidget(self._pages)
         self._page_settings.setObjectName("PageCanvas")
 
         self._build_overview_page()
         self._build_full_page()
+        self._build_stress_page()
         self._build_settings_page()
 
         self._pages.addWidget(self._page_overview)
         self._pages.addWidget(self._page_full)
+        self._pages.addWidget(self._page_stress)
         self._pages.addWidget(self._page_settings)
         self._switch_page("overview")
 
@@ -629,6 +646,9 @@ class PerformanceMonitorApp:
         self._active_page = page
         if page == "settings":
             self._pages.setCurrentWidget(self._page_settings)
+        elif page == "stress":
+            self._pages.setCurrentWidget(self._page_stress)
+            self._refresh_stress_leaderboard()
         elif page == "full":
             self._pages.setCurrentWidget(self._page_full)
             if self._last_sample is not None:
@@ -1180,6 +1200,515 @@ class PerformanceMonitorApp:
                     self._set_lbl(tile.load_lbl, "--%", t.text_muted)
             else:
                 self._set_lbl(tile.load_lbl, "--%", t.text_muted)
+
+    # ------------------------------------------------------------------
+    # Page 1c: Stress Test & Saved Scores Leaderboard
+    # ------------------------------------------------------------------
+
+    def _build_stress_page(self) -> None:
+        t = self._theme
+        outer_lay = QVBoxLayout(self._page_stress)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(0)
+
+        scroll = QScrollArea(self._page_stress)
+        scroll.setObjectName("SettingsScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer_lay.addWidget(scroll)
+
+        body = QWidget(scroll)
+        body.setObjectName("ScrollBody")
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(18, 14, 18, 16)
+        body_lay.setSpacing(GAP_BENTO)
+        scroll.setWidget(body)
+
+        # --- Card 1: Stress Test Setup ---
+        cfg_card, cfg_lay = self._make_section_card(
+            body,
+            "CPU & GPU Stress Test",
+            "Sustained workload in a dedicated window with automatic telemetry recording and scoring",
+        )
+        body_lay.addWidget(cfg_card)
+
+        self._ed_stress_name = self._add_input_row(
+            cfg_card,
+            cfg_lay,
+            "Result Name",
+            hint="Optional label for the leaderboard (e.g. Stock, Undervolt -30mV, Performance Mode)",
+        )
+        self._ed_stress_name.setPlaceholderText("e.g. Boost Profile A")
+
+        self._seg_stress_cpu = self._add_segmented_row(
+            cfg_card,
+            cfg_lay,
+            "CPU Workload",
+            [("multi", "Multi-Core"), ("single", "Single-Core")],
+        )
+        self._seg_stress_cpu.setValue("multi", emit=False)
+
+        self._sw_stress_gpu = self._add_switch_row(
+            cfg_card,
+            cfg_lay,
+            "Include GPU Stress Test",
+            "Render a fixed-resolution OpenGL raymarching shader alongside the CPU workload",
+        )
+        self._sw_stress_gpu.setCheckedSilent(True)
+
+        self._seg_stress_res = self._add_segmented_row(
+            cfg_card,
+            cfg_lay,
+            "GPU Resolution",
+            [("720p", "720p"), ("1080p", "1080p"), ("1440p", "1440p")],
+        )
+        self._seg_stress_res.setValue("1080p", emit=False)
+
+        # Duration row (presets + custom input)
+        dur_row = QHBoxLayout()
+        dur_row.setContentsMargins(0, 6, 0, 6)
+        dur_row.setSpacing(8)
+
+        dur_lbl = QLabel("Duration", cfg_card)
+        dur_lbl.setFont(self._f_sm)
+        self._primary_labels.append(dur_lbl)
+        dur_row.addWidget(dur_lbl)
+        dur_row.addStretch(1)
+
+        self._ed_stress_dur = QLineEdit("5", cfg_card)
+        self._ed_stress_dur.setFont(self._f_mono_sm)
+        self._ed_stress_dur.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._ed_stress_dur.setFixedWidth(64)
+
+        self._seg_stress_unit = SegmentedControl(
+            options=[("min", "Min"), ("sec", "Sec")],
+            initial="min",
+            theme=t,
+            font=self._f_xs_bold,
+            accent_active=True,
+            parent=cfg_card,
+        )
+        self._segmented_controls.append(self._seg_stress_unit)
+
+        for p_lbl, p_val, p_unit in [("30s", "30", "sec"), ("5m", "5", "min"), ("10m", "10", "min"), ("15m", "15", "min")]:
+            b = CozyPillButton(p_lbl, theme=t, variant="recessed", font=self._f_xs_bold, pad_x=10, pad_y=4, parent=cfg_card)
+            b.clicked.connect(
+                lambda _c=False, v=p_val, u=p_unit: (self._ed_stress_dur.setText(v), self._seg_stress_unit.setValue(u))
+            )
+            self._pill_buttons.append(b)
+            dur_row.addWidget(b)
+
+        dur_row.addSpacing(4)
+        dur_row.addWidget(self._ed_stress_dur)
+        dur_row.addWidget(self._seg_stress_unit)
+        cfg_lay.addLayout(dur_row)
+
+        cfg_lay.addSpacing(6)
+        start_row = QHBoxLayout()
+        start_row.setContentsMargins(0, 2, 0, 2)
+        start_row.setSpacing(10)
+
+        self._btn_start_stress = CozyPillButton(
+            "▶  Start Stress Test",
+            theme=t,
+            variant="primary",
+            font=self._f_ui_bold,
+            pad_x=20,
+            pad_y=8,
+            parent=cfg_card,
+        )
+        self._btn_start_stress.clicked.connect(self._on_start_stress_clicked)
+        self._pill_buttons.append(self._btn_start_stress)
+        start_row.addWidget(self._btn_start_stress)
+
+        self._stress_status_lbl = QLabel("Opens a live stress window with an instant Stop button", cfg_card)
+        self._stress_status_lbl.setFont(self._f_xs)
+        self._muted_labels.append(self._stress_status_lbl)
+        start_row.addWidget(self._stress_status_lbl, 1)
+        cfg_lay.addLayout(start_row)
+
+        # --- Card 2: Mini Leaderboard ---
+        lb_card = CozyCard(body, theme=t, radius=20, pad_x=20, pad_y=18)
+        self._cards.append(lb_card)
+        lb_lay = lb_card.body_layout
+
+        lb_hdr = QHBoxLayout()
+        lb_hdr.setContentsMargins(0, 0, 0, 4)
+        lb_hdr.setSpacing(10)
+
+        lb_title_col = QVBoxLayout()
+        lb_title_col.setSpacing(2)
+        lb_title = QLabel("Saved Results Leaderboard", lb_card)
+        lb_title.setFont(self._f_section)
+        self._primary_labels.append(lb_title)
+        lb_title_col.addWidget(lb_title)
+
+        lb_sub = QLabel("Ranked highest score first — compare boosts, fan curves, and thermal profiles", lb_card)
+        lb_sub.setFont(self._f_xs)
+        self._secondary_labels.append(lb_sub)
+        lb_title_col.addWidget(lb_sub)
+        lb_hdr.addLayout(lb_title_col, 1)
+
+        self._seg_lb_filter = SegmentedControl(
+            options=[("all", "All"), ("multi_gpu", "Multi+GPU"), ("multi", "Multi"), ("single", "1-Core")],
+            initial="all",
+            theme=t,
+            font=self._f_xs_bold,
+            accent_active=True,
+            parent=lb_card,
+        )
+        self._seg_lb_filter.valueChanged.connect(lambda _v: self._refresh_stress_leaderboard())
+        self._segmented_controls.append(self._seg_lb_filter)
+        lb_hdr.addWidget(self._seg_lb_filter)
+
+        lb_lay.addLayout(lb_hdr)
+        lb_lay.addSpacing(8)
+        lb_lay.addWidget(self._make_divider(lb_card))
+        lb_lay.addSpacing(8)
+
+        self._lb_rows_wrap = QWidget(lb_card)
+        self._lb_rows_lay = QVBoxLayout(self._lb_rows_wrap)
+        self._lb_rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._lb_rows_lay.setSpacing(8)
+        lb_lay.addWidget(self._lb_rows_wrap)
+
+        body_lay.addWidget(lb_card)
+        body_lay.addStretch(1)
+        self._refresh_stress_leaderboard()
+
+    def _on_start_stress_clicked(self) -> None:
+        if self._active_stress_runner is not None and self._active_stress_runner.isVisible():
+            self._active_stress_runner.raise_()
+            self._active_stress_runner.activateWindow()
+            return
+
+        try:
+            raw_val = float(self._ed_stress_dur.text().strip())
+        except ValueError:
+            QMessageBox.warning(self.window, "Invalid Duration", "Please enter a valid number for stress test duration.")
+            return
+
+        secs = int(round(raw_val * 60.0)) if self._seg_stress_unit.value() == "min" else int(round(raw_val))
+        if secs < MIN_STRESS_SECONDS or secs > MAX_STRESS_SECONDS:
+            QMessageBox.warning(
+                self.window,
+                "Duration Out of Range",
+                f"Stress test duration must be between {MIN_STRESS_SECONDS} seconds and 60 minutes.",
+            )
+            return
+
+        cfg = StressTestConfig(
+            name=self._ed_stress_name.text().strip(),
+            duration_sec=secs,
+            single_core=(self._seg_stress_cpu.value() == "single"),
+            enable_gpu=self._sw_stress_gpu.isChecked(),
+            gpu_resolution=self._seg_stress_res.value() or "1080p",
+        )
+        self.launch_stress_test(cfg)
+
+    def launch_stress_test(self, cfg: StressTestConfig) -> StressRunnerWindow:
+        """Open the dedicated StressRunnerWindow and begin the timed stress test + auto-recording."""
+        def _start_rec(c: StressTestConfig) -> None:
+            self._stress_owns_recording = True
+            # Pad recorder target slightly so the StressRunnerWindow stops it cleanly at exact completion
+            self.start_recording(
+                duration_seconds=min(MAX_RECORD_SECONDS, c.duration_sec + 30),
+                label=c.name or c.mode_label,
+            )
+
+        def _stop_rec() -> Tuple[Optional[RecordingSummary], Optional[Path]]:
+            summary = self.stop_recording()
+            self._stress_owns_recording = False
+            saved: Optional[Path] = None
+            if summary is not None and summary.sample_count > 0:
+                saved = self._auto_save_recording_csv(summary)
+                self._last_record_summary = summary
+            return summary, saved
+
+        runner = StressRunnerWindow(
+            cfg=cfg,
+            theme=self._theme,
+            get_latest_sample=lambda: self._last_sample,
+            on_start_recording=_start_rec,
+            on_stop_recording=_stop_rec,
+            on_finished=self._on_stress_test_finished,
+            parent=self.window,
+        )
+        self._active_stress_runner = runner
+        self._stress_status_lbl.setText(f"Running {cfg.mode_label} stress test in separate window…")
+        runner.show()
+        runner.start_test()
+        return runner
+
+    def _on_stress_test_finished(
+        self,
+        result: StressResult,
+        summary: Optional[RecordingSummary],
+        saved_csv: Optional[Path],
+    ) -> None:
+        self._active_stress_runner = None
+        self._stress_owns_recording = False
+        self._stress_status_lbl.setText("Opens a live stress window with an instant Stop button")
+        self._show_stress_result_dialog(result, summary, saved_csv)
+
+    def _show_stress_result_dialog(
+        self,
+        result: StressResult,
+        summary: Optional[RecordingSummary],
+        saved_csv: Optional[Path],
+    ) -> None:
+        t = self._theme
+        dlg = QDialog(self.window)
+        dlg.setWindowTitle("Stress Test Results")
+        dlg.setModal(False)
+        dlg.resize(520, 470)
+        dlg.setStyleSheet(self._build_qss(t) + f"\nQDialog {{ background-color: {t.bg_canvas}; color: {t.text_primary}; }}")
+        apply_modern_window_chrome(dlg, caption_hex=t.bg_canvas, border_hex=t.border_warm, rounded=True, dark_mode=t.is_dark)
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        status_txt = "Stress Test Complete" if result.completed else "Stress Test Stopped Early"
+        hdr = QLabel(status_txt, dlg)
+        hdr.setFont(self._f_section)
+        hdr.setStyleSheet(f"color: {t.text_primary}; background: transparent;")
+        lay.addWidget(hdr)
+
+        sub = QLabel(
+            f"{result.mode_label}  ·  Ran {result.duration_actual_sec:.1f}s / {result.duration_target_sec}s",
+            dlg,
+        )
+        sub.setFont(self._f_xs)
+        sub.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
+        lay.addWidget(sub)
+
+        # Hero score bento card
+        sc_card = CozyCard(dlg, theme=t, radius=16, pad_x=16, pad_y=12)
+        sc_grid = QGridLayout()
+        sc_grid.setContentsMargins(0, 0, 0, 0)
+        sc_grid.setHorizontalSpacing(14)
+
+        def _score_col(col: int, caption: str, val_txt: str, accent: str) -> None:
+            c = QLabel(caption, sc_card)
+            c.setFont(self._f_micro)
+            c.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
+            v = QLabel(val_txt, sc_card)
+            v.setFont(self._f_hero if col == 0 else self._f_sub_val)
+            v.setStyleSheet(f"color: {accent}; background: transparent;")
+            sc_grid.addWidget(c, 0, col)
+            sc_grid.addWidget(v, 1, col)
+            sc_grid.setColumnStretch(col, 1)
+
+        _score_col(0, "TOTAL SCORE", f"{result.total_score:,}", t.accent_terracotta)
+        _score_col(1, "CPU SCORE", f"{result.cpu_score:,}", t.text_primary)
+        _score_col(
+            2,
+            "GPU SCORE",
+            f"{result.gpu_score:,}" if result.gpu_enabled and result.gpu_score > 0 else "Off",
+            t.accent_sage if result.gpu_score > 0 else t.text_muted,
+        )
+        sc_card.body_layout.addLayout(sc_grid)
+        lay.addWidget(sc_card)
+
+        # Thermal & power telemetry summary
+        details: List[str] = []
+        if result.cpu_temp_avg_c is not None:
+            details.append(f"CPU Temp: {result.cpu_temp_avg_c:.1f} °C avg / {result.cpu_temp_max_c:.1f} °C max")
+        if result.cpu_power_avg_w is not None:
+            details.append(f"CPU Power: {result.cpu_power_avg_w:.1f} W avg")
+        if result.cpu_clock_avg_mhz is not None:
+            stab = f"  (Stability: {result.clock_stability_pct:.1f}%)" if result.clock_stability_pct is not None else ""
+            details.append(f"CPU Clock: {result.cpu_clock_avg_mhz:.0f} MHz avg{stab}")
+        if result.hottest_core:
+            details.append(f"Hottest Core: {result.hottest_core}")
+        if result.gpu_enabled and result.gpu_avg_fps is not None:
+            res_str = result.gpu_resolution or "720p"
+            details.append(f"GPU Shader: {result.gpu_avg_fps:.1f} FPS avg ({res_str})")
+        if result.gpu_temp_avg_c is not None:
+            details.append(f"GPU Temp: {result.gpu_temp_avg_c:.1f} °C avg / {result.gpu_temp_max_c:.1f} °C max")
+        if result.gpu_power_avg_w is not None:
+            details.append(f"GPU Power: {result.gpu_power_avg_w:.1f} W avg")
+        if saved_csv is not None:
+            details.append(f"Auto-saved Recording: {saved_csv.name}")
+
+        det_box = QTextEdit(dlg)
+        det_box.setReadOnly(True)
+        det_box.setFont(self._f_mono_sm)
+        det_box.setStyleSheet(
+            f"background-color: {t.bg_card}; color: {t.text_primary}; "
+            f"border: 1px solid {t.border_warm}; border-radius: 12px; padding: 8px;"
+        )
+        det_box.setPlainText("\n".join(details) if details else "Stress test completed.")
+        lay.addWidget(det_box, 1)
+
+        # Editable Result Name
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        nl = QLabel("Save Name:", dlg)
+        nl.setFont(self._f_xs_bold)
+        nl.setStyleSheet(f"color: {t.text_secondary}; background: transparent;")
+        name_row.addWidget(nl)
+
+        ed_name = QLineEdit(result.name, dlg)
+        ed_name.setFont(self._f_sm)
+        name_row.addWidget(ed_name, 1)
+        lay.addLayout(name_row)
+
+        # Footer action buttons
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        b_discard = CozyPillButton("Discard", theme=t, variant="ghost", font=self._f_xs, pad_x=10, pad_y=6, parent=dlg)
+        b_discard.clicked.connect(dlg.reject)
+        btn_row.addWidget(b_discard)
+
+        if saved_csv is not None and saved_csv.is_file():
+            b_cmp = CozyPillButton("Compare CSV", theme=t, variant="secondary", font=self._f_xs_bold, pad_x=12, pad_y=6, parent=dlg)
+            b_cmp.clicked.connect(lambda: self._open_compare_dialog(initial_a=saved_csv))
+            btn_row.addWidget(b_cmp)
+
+        btn_row.addStretch(1)
+
+        b_save = CozyPillButton("Save to Leaderboard", theme=t, variant="primary", font=self._f_sm_bold, pad_x=16, pad_y=6, parent=dlg)
+
+        def _do_save() -> None:
+            chosen_name = ed_name.text().strip()
+            if chosen_name:
+                result.name = chosen_name
+            self._stress_store.add(result)
+            self._refresh_stress_leaderboard()
+            self._ed_stress_name.clear()
+            dlg.accept()
+
+        b_save.clicked.connect(_do_save)
+        btn_row.addWidget(b_save)
+        lay.addLayout(btn_row)
+
+        self._active_stress_result_dlg = dlg
+        dlg.show()
+
+    def _refresh_stress_leaderboard(self) -> None:
+        if not hasattr(self, "_lb_rows_lay"):
+            return
+        # Clear existing row widgets
+        while self._lb_rows_lay.count():
+            item = self._lb_rows_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        t = self._theme
+        flt = self._seg_lb_filter.value() or "all"
+        ranked = self._stress_store.ranked(mode_filter=flt)
+
+        if not ranked:
+            empty = QLabel(
+                "No stress test scores saved for this filter yet — run a test above to populate your leaderboard.",
+                self._lb_rows_wrap,
+            )
+            empty.setFont(self._f_sm)
+            empty.setWordWrap(True)
+            empty.setStyleSheet(f"color: {t.text_muted}; background: transparent; padding: 14px 4px;")
+            self._lb_rows_lay.addWidget(empty)
+            return
+
+        row_css = (
+            f"background-color: {t.bg_recessed}; "
+            f"border: 1px solid {t.border_warm}; "
+            f"border-radius: 12px;"
+        )
+
+        for rank_idx, res in enumerate(ranked, start=1):
+            row_frame = QFrame(self._lb_rows_wrap)
+            row_frame.setStyleSheet(row_css)
+            rl = QHBoxLayout(row_frame)
+            rl.setContentsMargins(12, 9, 12, 9)
+            rl.setSpacing(10)
+
+            # Rank pill (#1 ochre, #2 sage, #3 terracotta, else muted)
+            if rank_idx == 1:
+                r_bg, r_fg = t.accent_ochre_soft, t.accent_ochre
+            elif rank_idx == 2:
+                r_bg, r_fg = t.accent_sage_soft, t.accent_sage
+            elif rank_idx == 3:
+                r_bg, r_fg = t.accent_terracotta_soft, t.accent_terracotta
+            else:
+                r_bg, r_fg = t.bg_card, t.text_muted
+
+            rank_lbl = QLabel(f"#{rank_idx}", row_frame)
+            rank_lbl.setFont(self._f_mono_sm)
+            rank_lbl.setFixedWidth(34)
+            rank_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            rank_lbl.setStyleSheet(f"background-color: {r_bg}; color: {r_fg}; border-radius: 9px; padding: 3px 4px; border: none;")
+            rl.addWidget(rank_lbl)
+
+            # Name + telemetry meta column
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            tag = "" if res.completed else "  (Stopped Early)"
+            name_lbl = QLabel(f"{res.name}{tag}", row_frame)
+            name_lbl.setFont(self._f_sm_bold)
+            name_lbl.setStyleSheet(f"color: {t.text_primary}; background: transparent; border: none;")
+            info_col.addWidget(name_lbl)
+
+            meta_parts = [res.mode_label, f"{res.duration_actual_sec:.0f}s"]
+            if res.cpu_temp_max_c is not None:
+                meta_parts.append(f"CPU {res.cpu_temp_max_c:.0f}°C")
+            if res.cpu_power_avg_w is not None:
+                meta_parts.append(f"{res.cpu_power_avg_w:.0f}W")
+            if res.clock_stability_pct is not None:
+                meta_parts.append(f"Stab {res.clock_stability_pct:.0f}%")
+            if res.gpu_enabled and res.gpu_temp_max_c is not None:
+                meta_parts.append(f"GPU {res.gpu_temp_max_c:.0f}°C")
+            meta_lbl = QLabel("  ·  ".join(meta_parts), row_frame)
+            meta_lbl.setFont(self._f_xs)
+            meta_lbl.setStyleSheet(f"color: {t.text_muted}; background: transparent; border: none;")
+            info_col.addWidget(meta_lbl)
+            rl.addLayout(info_col, 1)
+
+            # Score column (tabular monospace)
+            sc_col = QVBoxLayout()
+            sc_col.setSpacing(1)
+            tot_lbl = QLabel(f"{res.total_score:,} pts", row_frame)
+            tot_lbl.setFont(self._f_sub_val)
+            tot_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+            tot_lbl.setStyleSheet(f"color: {t.accent_terracotta if rank_idx == 1 else t.text_primary}; background: transparent; border: none;")
+            sc_col.addWidget(tot_lbl)
+
+            sub_sc = f"CPU {res.cpu_score:,}" + (f" · GPU {res.gpu_score:,}" if res.gpu_enabled else "")
+            sub_sc_lbl = QLabel(sub_sc, row_frame)
+            sub_sc_lbl.setFont(self._f_xs)
+            sub_sc_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+            sub_sc_lbl.setStyleSheet(f"color: {t.text_secondary}; background: transparent; border: none;")
+            sc_col.addWidget(sub_sc_lbl)
+            rl.addLayout(sc_col)
+
+            # Row actions: Rename, Compare CSV (if recorded), Delete
+            b_ren = CozyPillButton("Rename", theme=t, variant="ghost", font=self._f_xs, pad_x=8, pad_y=4, parent=row_frame)
+            b_ren.clicked.connect(lambda _c=False, r=res: self._rename_stress_result(r))
+            rl.addWidget(b_ren)
+
+            if res.recording_csv and Path(res.recording_csv).is_file():
+                b_csv = CozyPillButton("Compare", theme=t, variant="ghost", font=self._f_xs, pad_x=8, pad_y=4, parent=row_frame)
+                b_csv.clicked.connect(lambda _c=False, p=Path(res.recording_csv): self._open_compare_dialog(initial_a=p))
+                rl.addWidget(b_csv)
+
+            b_del = CozyPillButton("✕", theme=t, variant="ghost", font=self._f_xs, pad_x=7, pad_y=4, parent=row_frame)
+            b_del.clicked.connect(lambda _c=False, rid=res.id: self._delete_stress_result(rid))
+            rl.addWidget(b_del)
+
+            self._lb_rows_lay.addWidget(row_frame)
+
+    def _rename_stress_result(self, res: StressResult) -> None:
+        new_name, ok = QInputDialog.getText(self.window, "Rename Stress Result", "New result name:", text=res.name)
+        if ok and new_name.strip():
+            self._stress_store.rename(res.id, new_name.strip())
+            self._refresh_stress_leaderboard()
+
+    def _delete_stress_result(self, result_id: str) -> None:
+        self._stress_store.delete(result_id)
+        self._refresh_stress_leaderboard()
 
     # ------------------------------------------------------------------
     # Page 2: Settings, Overlay & Filter/View Rules
@@ -2044,7 +2573,7 @@ class PerformanceMonitorApp:
                 self._completed_summary = None
         if is_rec:
             self._refresh_header_state()
-        if completed is not None:
+        if completed is not None and not self._stress_owns_recording:
             self._finalize_recording_summary(completed)
 
     def _set_lbl(self, widget: QLabel, text: str, fg: Optional[str] = None) -> None:
@@ -2856,6 +3385,13 @@ class PerformanceMonitorApp:
 
     def _cleanup_on_close(self) -> None:
         self._drain_timer.stop()
+        if self._active_stress_runner is not None:
+            try:
+                self._active_stress_runner.stop_early()
+                self._active_stress_runner.close()
+            except Exception:
+                pass
+            self._active_stress_runner = None
         try:
             self.config.ui.window_width = max(700, self.window.width())
             self.config.ui.window_height = max(520, self.window.height())
