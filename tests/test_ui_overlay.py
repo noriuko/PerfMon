@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import QApplication
 
 from perfmon.config import AppConfig
@@ -81,9 +81,13 @@ class TestBaseAppAndOverlay(unittest.TestCase):
                 app.window.show()
                 QApplication.processEvents()
 
-                # 1. Base App must NOT be always-on-top, and per-core bar chart is removed
+                # 1. Base App must NOT be always-on-top, per-core bar chart is removed,
+                # and TelemetryWorker runs as a LowPriority QThread
                 self.assertFalse(bool(app.window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
                 self.assertFalse(hasattr(app, "_cores_canvas"))
+                self.assertIsInstance(app._worker, QThread)
+                self.assertTrue(app._worker.isRunning())
+                self.assertEqual(app._worker.priority(), QThread.Priority.LowPriority)
 
                 # Test switching between Overview and Settings pages
                 app._switch_page("settings")

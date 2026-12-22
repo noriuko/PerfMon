@@ -15,12 +15,17 @@ import struct
 import subprocess
 import sys
 import time
-from ctypes import wintypes
 from pathlib import Path
 from typing import Callable, List, Optional
 
 import psutil
 
+from ..collectors._shm import (
+    FILE_MAP_ALL_ACCESS,
+    FILE_MAP_READ,
+    create_shm_kernel32,
+    get_mapped_region_size,
+)
 from ..config import DetectionThresholds, OverlayConfig
 from ..core.runtime_tools import stage_bundled_dir
 from ..models import Severity, SpikeCause, SpikeEvent, TelemetrySample
@@ -28,9 +33,6 @@ from ..models import Severity, SpikeCause, SpikeEvent, TelemetrySample
 
 RTSS_SIGNATURE = 0x52545353  # 'RTSS'
 RTSS_OSD_OWNER = b"PerfMonOSD"
-
-FILE_MAP_READ = 0x0004
-FILE_MAP_ALL_ACCESS = 0x000F001F
 
 # Cozy Atelier palette tags defined once at the head of each RTSS OSD payload
 _RTSS_COLOR_PALETTE = "<C0=D97757><C1=7C9A82><C2=D4A359><C3=B86B52><C4=EDE6DC><C5=A89F94>"
@@ -382,6 +384,7 @@ class RTSSOverlayController:
         self._last_win32_err: int = 0
         self._active_event: Optional[SpikeEvent] = None
         self._active_event_ts: float = 0.0
+        self._last_hook_poll_mono: float = 0.0
         self._kernel32 = None
 
     @property
@@ -397,25 +400,8 @@ class RTSSOverlayController:
     # ------------------------------------------------------------------
 
     def _get_kernel32(self):
-        if os.name != "nt":
-            return None
         if self._kernel32 is None:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-            k32.OpenFileMappingW.restype = wintypes.HANDLE
-            k32.MapViewOfFile.argtypes = [
-                wintypes.HANDLE,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                ctypes.c_size_t,
-            ]
-            k32.MapViewOfFile.restype = ctypes.c_void_p
-            k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
-            k32.UnmapViewOfFile.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle.restype = wintypes.BOOL
-            self._kernel32 = k32
+            self._kernel32 = create_shm_kernel32()
         return self._kernel32
 
     def _is_rtss_running(self) -> bool:
@@ -431,15 +417,18 @@ class RTSSOverlayController:
         return True
 
     @staticmethod
-    def _scan_hooked_3d_app(p_map: int, hdr_vals: tuple) -> Optional[str]:
+    def _scan_hooked_3d_app(p_map: int, hdr_vals: tuple, region_sz: int) -> Optional[str]:
         """Return the most recently active 3D game exe hooked by RTSS, if any."""
         _sig, _ver, app_entry_sz, app_arr_off, app_arr_sz = hdr_vals[:5]
-        if app_entry_sz < 284 or app_arr_sz == 0 or app_arr_sz > 2048:
+        if app_arr_off < 36 or app_entry_sz < 284 or app_arr_sz == 0 or app_arr_sz > 2048:
             return None
         best_time = -1
         best_name: Optional[str] = None
         for idx in range(app_arr_sz):
-            base = p_map + app_arr_off + idx * app_entry_sz
+            off = app_arr_off + idx * app_entry_sz
+            if off + 284 > region_sz:
+                break
+            base = p_map + off
             pid = ctypes.c_uint32.from_address(base).value
             if pid == 0:
                 continue
@@ -467,10 +456,13 @@ class RTSSOverlayController:
             if not p_map:
                 return None
             try:
+                region_sz = get_mapped_region_size(k32, p_map)
+                if region_sz < 36:
+                    return None
                 hdr_vals = struct.unpack_from("<9I", ctypes.string_at(p_map, 36), 0)
                 if hdr_vals[0] != RTSS_SIGNATURE or hdr_vals[1] < 0x00020000:
                     return None
-                return self._scan_hooked_3d_app(p_map, hdr_vals)
+                return self._scan_hooked_3d_app(p_map, hdr_vals, region_sz)
             finally:
                 k32.UnmapViewOfFile(p_map)
         except Exception:
@@ -493,6 +485,9 @@ class RTSSOverlayController:
                 self._last_win32_err = ctypes.get_last_error()
                 return False
             try:
+                region_sz = get_mapped_region_size(k32, p_map)
+                if region_sz < 40:
+                    return False
                 hdr_vals = struct.unpack_from("<9Ii", ctypes.string_at(p_map, 40), 0)
                 (
                     sig,
@@ -503,13 +498,15 @@ class RTSSOverlayController:
                     osd_entry_sz,
                     osd_arr_off,
                     osd_arr_sz,
-                    osd_frame,
+                    _osd_frame,
                     _dw_busy,
                 ) = hdr_vals
 
                 if sig != RTSS_SIGNATURE or ver < 0x00020000:
                     return False
-                if osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
+                if osd_arr_off < 36 or osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
+                    return False
+                if osd_arr_off + osd_arr_sz * osd_entry_sz > region_sz:
                     return False
 
                 owner_clean = RTSS_OSD_OWNER
@@ -553,12 +550,14 @@ class RTSSOverlayController:
                         encoded = _encode_rtss_text(text, 256)
                         buf_256 = (encoded + b"\x00" * 256)[:256]
                         ctypes.memmove(target_base, buf_256, 256)
+                    # Re-read current dwOSDFrame while holding dwBusy so concurrent updates aren't clobbered
+                    frame_ptr = ctypes.c_uint32.from_address(p_map + 32)
+                    frame_ptr.value = (frame_ptr.value + 1) & 0xFFFFFFFF
                 finally:
                     if use_dw_busy:
                         ctypes.c_int32.from_address(p_map + 36).value = 0
 
-                ctypes.c_uint32.from_address(p_map + 32).value = (osd_frame + 1) & 0xFFFFFFFF
-                self.hooked_app = self._scan_hooked_3d_app(p_map, hdr_vals)
+                self.hooked_app = self._scan_hooked_3d_app(p_map, hdr_vals, region_sz)
                 return True
             finally:
                 k32.UnmapViewOfFile(p_map)
@@ -579,6 +578,9 @@ class RTSSOverlayController:
             if not p_map:
                 return False
             try:
+                region_sz = get_mapped_region_size(k32, p_map)
+                if region_sz < 40:
+                    return False
                 (
                     sig,
                     ver,
@@ -588,26 +590,46 @@ class RTSSOverlayController:
                     osd_entry_sz,
                     osd_arr_off,
                     osd_arr_sz,
-                    osd_frame,
+                    _osd_frame,
                 ) = struct.unpack_from("<9I", ctypes.string_at(p_map, 36), 0)
 
                 if sig != RTSS_SIGNATURE or ver < 0x00020000:
                     return False
-                if osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
+                if osd_arr_off < 36 or osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
+                    return False
+                if osd_arr_off + osd_arr_sz * osd_entry_sz > region_sz:
                     return False
 
-                released = False
-                for idx in range(1, osd_arr_sz):
-                    slot_base = p_map + osd_arr_off + idx * osd_entry_sz
-                    slot_owner = ctypes.string_at(slot_base + 256, 256).split(b"\x00", 1)[0]
-                    if slot_owner == RTSS_OSD_OWNER:
-                        ctypes.memset(slot_base, 0, 512)
-                        if ver >= 0x00020007 and osd_entry_sz >= 512 + 4096:
-                            ctypes.memset(slot_base + 512, 0, 4096)
-                        released = True
+                use_dw_busy = ver >= 0x0002000E
+                acquired = False
+                if use_dw_busy:
+                    busy_ptr = ctypes.c_int32.from_address(p_map + 36)
+                    for _ in range(10):
+                        if not (busy_ptr.value & 1):
+                            busy_ptr.value = 1
+                            acquired = True
+                            break
+                        time.sleep(0.002)
+                    if not acquired:
+                        return False
 
-                if released:
-                    ctypes.c_uint32.from_address(p_map + 32).value = (osd_frame + 1) & 0xFFFFFFFF
+                released = False
+                try:
+                    for idx in range(1, osd_arr_sz):
+                        slot_base = p_map + osd_arr_off + idx * osd_entry_sz
+                        slot_owner = ctypes.string_at(slot_base + 256, 256).split(b"\x00", 1)[0]
+                        if slot_owner == RTSS_OSD_OWNER:
+                            ctypes.memset(slot_base, 0, 512)
+                            if ver >= 0x00020007 and osd_entry_sz >= 512 + 4096:
+                                ctypes.memset(slot_base + 512, 0, 4096)
+                            released = True
+
+                    if released:
+                        frame_ptr = ctypes.c_uint32.from_address(p_map + 32)
+                        frame_ptr.value = (frame_ptr.value + 1) & 0xFFFFFFFF
+                finally:
+                    if use_dw_busy and acquired:
+                        ctypes.c_int32.from_address(p_map + 36).value = 0
                 return released
             finally:
                 k32.UnmapViewOfFile(p_map)
@@ -727,7 +749,7 @@ class RTSSOverlayController:
                         p.terminate()
                     except Exception:
                         pass
-                _gone, alive = psutil.wait_procs(targets, timeout=1.5)
+                _gone, alive = psutil.wait_procs(targets, timeout=0.6)
                 for p in alive:
                     try:
                         p.kill()
@@ -770,7 +792,7 @@ class RTSSOverlayController:
         if not self._enabled or self._cfg is None or self._thresholds is None:
             return
 
-        if self._active_event is not None and (time.time() - self._active_event_ts) > 5.0:
+        if self._active_event is not None and (time.monotonic() - self._active_event_ts) > 5.0:
             self._active_event = None
 
         if not self._is_rtss_running():
@@ -808,8 +830,11 @@ class RTSSOverlayController:
                 self.status_text = f"RTSS connected, OSD write failed{err_s}"
                 return
         else:
-            # Refresh hooked 3D app indicator periodically even if OSD text didn't change
-            self.hooked_app = self._poll_hooked_3d_app()
+            # Refresh hooked 3D app indicator periodically (every 2s) or immediately when injected fn is used
+            now_mono = time.monotonic()
+            if self._hooked_app_fn is not None or (now_mono - self._last_hook_poll_mono) >= 2.0:
+                self._last_hook_poll_mono = now_mono
+                self.hooked_app = self._poll_hooked_3d_app()
 
         self.active = True
         self.status_is_warn = False
@@ -817,7 +842,7 @@ class RTSSOverlayController:
 
     def notify_spike(self, event: SpikeEvent) -> None:
         self._active_event = event
-        self._active_event_ts = time.time()
+        self._active_event_ts = time.monotonic()
         if self._enabled and self._cfg is not None and self._cfg.show_spikes and self._last_sample is not None:
             self._last_text = None
             self.update_sample(self._last_sample)

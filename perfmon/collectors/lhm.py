@@ -22,7 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+from xml.sax.saxutils import quoteattr
 
+from ..core.io_utils import atomic_write_text, log_exception, log_warning
 from ..core.runtime_tools import stage_bundled_dir
 from .pdh import is_windows_admin
 
@@ -33,8 +35,8 @@ class LHMMetrics:
     cpu_power_w: Optional[float] = None
     cpu_avg_clock_mhz: Optional[float] = None
     cpu_max_clock_mhz: Optional[float] = None
-    cpu_per_core_clock_mhz: List[float] = field(default_factory=list)
-    cpu_per_core_temp_c: List[float] = field(default_factory=list)
+    cpu_per_core_clock_mhz: List[Optional[float]] = field(default_factory=list)
+    cpu_per_core_temp_c: List[Optional[float]] = field(default_factory=list)
     cpu_core_labels: List[str] = field(default_factory=list)
     # Fallback GPU fields for AMD/Intel GPUs when NVML is unavailable
     gpu_name: Optional[str] = None
@@ -44,7 +46,21 @@ class LHMMetrics:
     gpu_power_w: Optional[float] = None
 
 
+@dataclass
+class _GPUNodeStats:
+    name: str
+    is_discrete: bool = False
+    load_pct: Optional[float] = None
+    clock_mhz: Optional[float] = None
+    temp_c: Optional[float] = None
+    power_w: Optional[float] = None
+
+
 _NUM_RE = re.compile(r"([-+]?\d+(?:[.,]\d+)?)")
+_CORE_NUM_RE = re.compile(r"core\s*#?(\d+)", re.IGNORECASE)
+_ANY_NUM_RE = re.compile(r"(\d+)")
+_IGPU_TOKENS = ("uhd", "iris", "integrated", "vega", "radeon(tm) graphics", "hd graphics")
+_DGPU_TOKENS = ("rtx", "gtx", "geforce", "rx ", "arc a", "arc b", "quadro")
 
 
 def _parse_sensor_float(text: str) -> Optional[float]:
@@ -57,6 +73,36 @@ def _parse_sensor_float(text: str) -> Optional[float]:
         return float(match.group(1).replace(",", "."))
     except ValueError:
         return None
+
+
+def _is_discrete_gpu_name(name: str, sensor_id: str = "") -> bool:
+    low = (name or "").lower()
+    sid = (sensor_id or "").lower()
+    if "integrated" in sid:
+        return False
+    if "nvidia" in sid or any(tok in low for tok in _DGPU_TOKENS):
+        return True
+    if any(tok in low for tok in _IGPU_TOKENS):
+        return False
+    return False
+
+
+def _pick_best_gpu(candidates: List[_GPUNodeStats]) -> Optional[_GPUNodeStats]:
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    # Prefer discrete GPUs over integrated GPUs, then highest active power/load
+    candidates.sort(
+        key=lambda g: (
+            1 if g.is_discrete else 0,
+            1 if (g.load_pct is not None or g.temp_c is not None) else 0,
+            g.power_w or 0.0,
+            g.load_pct or 0.0,
+        ),
+        reverse=True,
+    )
+    return candidates[0]
 
 
 def _search_roots(configured_path: Optional[str]) -> List[Path]:
@@ -114,8 +160,8 @@ def _discover_lhm_exe(configured_path: Optional[str]) -> Optional[Path]:
     return None
 
 
-def _ensure_lhm_headless_config(lhm_exe: Path, http_url: str) -> None:
-    """Create or update LibreHardwareMonitor.config so it starts minimized with HTTP enabled."""
+def _ensure_lhm_headless_config(lhm_exe: Path, http_url: str, enable_gpu: bool = True) -> None:
+    """Create or update LibreHardwareMonitor.config safely (XML-escaped) for headless HTTP mode."""
     parsed = urlparse(http_url)
     port = str(parsed.port or 8085)
     host = parsed.hostname or "127.0.0.1"
@@ -130,10 +176,11 @@ def _ensure_lhm_headless_config(lhm_exe: Path, http_url: str) -> None:
         "listenerIp": host,
         "listenerPort": port,
         "cpuMenuItem": "true",
-        "gpuMenuItem": "true",
+        "gpuMenuItem": "true" if enable_gpu else "false",
         "mainboardMenuItem": "false",
         "ramMenuItem": "false",
         "hddMenuItem": "false",
+        "storageMenuItem": "false",
         "nicMenuItem": "false",
         "fanControllerMenuItem": "false",
         "psuMenuItem": "false",
@@ -153,19 +200,20 @@ def _ensure_lhm_headless_config(lhm_exe: Path, http_url: str) -> None:
                     v = elem.attrib.get("value")
                     if k is not None and v is not None:
                         existing[k] = v
-        except Exception:
+        except Exception as exc:
+            log_warning("lhm.config", f"Resetting unreadable {cfg_path}: {exc}")
             existing = {}
 
     existing.update(desired)
 
     lines = ['<?xml version="1.0" encoding="utf-8"?>', "<configuration>", "  <appSettings>"]
     for k, v in existing.items():
-        lines.append(f'    <add key="{k}" value="{v}" />')
+        lines.append(f"    <add key={quoteattr(str(k))} value={quoteattr(str(v))} />")
     lines.extend(["  </appSettings>", "</configuration>", ""])
     try:
-        cfg_path.write_text("\n".join(lines), encoding="utf-8")
-    except Exception:
-        pass
+        atomic_write_text(cfg_path, "\n".join(lines), encoding="utf-8")
+    except Exception as exc:
+        log_exception("_ensure_lhm_headless_config", exc)
 
 
 class LibreHardwareMonitorCollector:
@@ -176,29 +224,38 @@ class LibreHardwareMonitorCollector:
         dll_path: Optional[str] = None,
         http_url: str = "http://localhost:8085/data.json",
         auto_launch: bool = True,
+        enable_gpu: bool = True,
+        skip_connect: bool = False,
     ) -> None:
         self._dll_path = _discover_lhm_dll(dll_path)
         self._exe_path = _discover_lhm_exe(dll_path)
         self._http_url = http_url
         self._auto_launch = auto_launch
+        self._enable_gpu = bool(enable_gpu)
         self._computer = None
         self._sensor_type_enum = None
         self._hw_type_enum = None
         self._spawned_proc: Optional[subprocess.Popen] = None
         self._http_conn: Optional[http.client.HTTPConnection] = None
         self._last_http_retry = 0.0
+        self._http_failures = 0
+        self._retry_interval_sec = 1.5
+
+        parsed = urlparse(http_url) if http_url else None
+        self._url_scheme = (parsed.scheme.lower() if parsed and parsed.scheme else "http")
+        self._url_host = (parsed.hostname if parsed and parsed.hostname else "127.0.0.1")
+        self._url_port = (parsed.port if parsed and parsed.port else (443 if self._url_scheme == "https" else 8085))
+        self._url_path = (parsed.path if parsed and parsed.path else "/data.json")
+        if parsed and parsed.query:
+            self._url_path = f"{self._url_path}?{parsed.query}"
 
         self.backend = "None"
-        self.detail = "Not active"
-        if self._http_conn is not None:
-            try:
-                self._http_conn.close()
-            except Exception:
-                pass
-            self._http_conn = None
-
+        self.detail = "Skipped (HWiNFO64 active)" if skip_connect else "Not active"
         self.active = False
         self._last_metrics = LHMMetrics()
+
+        if skip_connect:
+            return
 
         # 1. If LHM web server is already running, attach immediately
         if self._try_init_http():
@@ -227,7 +284,7 @@ class LibreHardwareMonitorCollector:
 
             computer = Hardware.Computer()
             computer.IsCpuEnabled = True
-            computer.IsGpuEnabled = True
+            computer.IsGpuEnabled = self._enable_gpu
             computer.IsMemoryEnabled = False
             computer.IsMotherboardEnabled = False
             computer.IsControllerEnabled = False
@@ -247,19 +304,25 @@ class LibreHardwareMonitorCollector:
             return False
         except Exception as exc:
             self.detail = f"LHM DLL init failed ({exc})"
+            log_exception("LibreHardwareMonitorCollector._try_init_dll", exc)
             return False
 
-    def _fetch_http_json(self, timeout: float = 0.35) -> Optional[Dict[str, Any]]:
+    def _fetch_http_json(self, timeout: float = 0.25) -> Optional[Dict[str, Any]]:
         if not self._http_url:
             return None
-        parsed = urlparse(self._http_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8085
-        path = parsed.path or "/data.json"
         try:
             if self._http_conn is None:
-                self._http_conn = http.client.HTTPConnection(host, port, timeout=timeout)
-            self._http_conn.request("GET", path, headers={"User-Agent": "PerfMon/1.0", "Connection": "keep-alive"})
+                conn_cls = (
+                    http.client.HTTPSConnection
+                    if self._url_scheme == "https"
+                    else http.client.HTTPConnection
+                )
+                self._http_conn = conn_cls(self._url_host, self._url_port, timeout=timeout)
+            self._http_conn.request(
+                "GET",
+                self._url_path,
+                headers={"User-Agent": "PerfMon/1.0", "Connection": "keep-alive"},
+            )
             resp = self._http_conn.getresponse()
             body = resp.read()
             if resp.status == 200:
@@ -276,11 +339,13 @@ class LibreHardwareMonitorCollector:
         return None
 
     def _try_init_http(self) -> bool:
-        data = self._fetch_http_json(timeout=0.3)
+        data = self._fetch_http_json(timeout=0.18)
         if data is not None:
             self.backend = "LHM HTTP"
             self.detail = f"Connected to {self._http_url}"
             self.active = True
+            self._http_failures = 0
+            self._retry_interval_sec = 1.5
             self._last_metrics = self._parse_http_tree(data)
             return True
         return False
@@ -292,7 +357,7 @@ class LibreHardwareMonitorCollector:
             self.detail = "Run as Administrator to auto-start CPU temp sensor"
             return False
 
-        _ensure_lhm_headless_config(self._exe_path, self._http_url)
+        _ensure_lhm_headless_config(self._exe_path, self._http_url, enable_gpu=self._enable_gpu)
         try:
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -304,17 +369,18 @@ class LibreHardwareMonitorCollector:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            self._retry_interval_sec = 1.5
             self.detail = "Starting LibreHardwareMonitor sensor server..."
             return True
         except Exception as exc:
             self.detail = f"Failed to start LibreHardwareMonitor.exe ({exc})"
+            log_exception("LibreHardwareMonitorCollector._try_spawn_lhm_exe", exc)
             return False
 
     def collect(self) -> LHMMetrics:
         if not self.active:
-            # Hot-connect once spawned (or user-launched) LHM HTTP server finishes booting
             now = time.monotonic()
-            if self._http_url and (now - self._last_http_retry) >= 1.5:
+            if self._http_url and (now - self._last_http_retry) >= self._retry_interval_sec:
                 self._last_http_retry = now
                 if self._try_init_http():
                     return self._last_metrics
@@ -322,6 +388,10 @@ class LibreHardwareMonitorCollector:
                     rc = self._spawned_proc.returncode
                     self._spawned_proc = None
                     self.detail = f"LHM exited (code {rc} — check .NET 10 Desktop Runtime)"
+                    self._retry_interval_sec = 10.0
+                elif self._spawned_proc is None:
+                    # Progressive backoff so failed HTTP probes don't stall fast polling every 1.5s
+                    self._retry_interval_sec = min(15.0, self._retry_interval_sec * 1.8)
             return self._last_metrics
 
         if self.backend == "LHM DLL":
@@ -337,9 +407,10 @@ class LibreHardwareMonitorCollector:
 
         SensorType = self._sensor_type_enum
         HardwareType = self._hw_type_enum
-        cpu_temps: Dict[str, float] = {}
-        cpu_powers: Dict[str, float] = {}
-        cpu_clocks: Dict[str, float] = {}
+        cpu_temps: Dict[str, Tuple[str, float]] = {}
+        cpu_powers: Dict[str, Tuple[str, float]] = {}
+        cpu_clocks: Dict[str, Tuple[str, float]] = {}
+        gpu_nodes: List[_GPUNodeStats] = []
 
         try:
             for hw in self._computer.Hardware:
@@ -353,76 +424,133 @@ class LibreHardwareMonitorCollector:
                             continue
                         val = float(sensor.Value)
                         sname = str(sensor.Name)
+                        sid = str(getattr(sensor, "Identifier", sname))
                         if sensor.SensorType == SensorType.Temperature:
-                            cpu_temps[sname] = val
+                            cpu_temps[sid] = (sname, val)
                         elif sensor.SensorType == SensorType.Power:
-                            cpu_powers[sname] = val
+                            cpu_powers[sid] = (sname, val)
                         elif sensor.SensorType == SensorType.Clock:
                             if "core" in sname.lower() and val > 100:
-                                cpu_clocks[sname] = round(val, 1)
+                                cpu_clocks[sid] = (sname, round(val, 1))
 
                 elif hw.HardwareType in (
                     HardwareType.GpuNvidia,
                     HardwareType.GpuAmd,
                     HardwareType.GpuIntel,
                 ):
-                    if out.gpu_name is None:
-                        out.gpu_name = str(hw.Name)
+                    gname = str(hw.Name)
+                    gstat = _GPUNodeStats(
+                        name=gname,
+                        is_discrete=(
+                            hw.HardwareType == HardwareType.GpuNvidia
+                            or _is_discrete_gpu_name(gname)
+                        ),
+                    )
                     for sensor in hw.Sensors:
                         if sensor.Value is None:
                             continue
                         val = float(sensor.Value)
                         sname = str(sensor.Name).lower()
-                        if sensor.SensorType == SensorType.Temperature and ("core" in sname or out.gpu_temp_c is None):
-                            out.gpu_temp_c = round(val, 1)
-                        elif sensor.SensorType == SensorType.Load and ("core" in sname or "d3d 3d" in sname or out.gpu_load_pct is None):
-                            out.gpu_load_pct = round(val, 1)
-                        elif sensor.SensorType == SensorType.Clock and "core" in sname:
-                            out.gpu_clock_mhz = round(val, 1)
-                        elif sensor.SensorType == SensorType.Power and ("package" in sname or "core" in sname or out.gpu_power_w is None):
-                            out.gpu_power_w = round(val, 1)
-        except Exception:
+                        if sensor.SensorType == SensorType.Temperature and ("core" in sname or gstat.temp_c is None):
+                            gstat.temp_c = round(val, 1)
+                        elif sensor.SensorType == SensorType.Load and ("core" in sname or "d3d 3d" in sname or gstat.load_pct is None):
+                            gstat.load_pct = round(val, 1)
+                        elif sensor.SensorType == SensorType.Clock and ("core" in sname or gstat.clock_mhz is None):
+                            gstat.clock_mhz = round(val, 1)
+                        elif sensor.SensorType == SensorType.Power and ("package" in sname or "core" in sname or gstat.power_w is None):
+                            gstat.power_w = round(val, 1)
+                    gpu_nodes.append(gstat)
+        except Exception as exc:
+            log_exception("LibreHardwareMonitorCollector._collect_dll", exc)
             return self._last_metrics
+
+        chosen_gpu = _pick_best_gpu(gpu_nodes)
+        if chosen_gpu is not None:
+            out.gpu_name = chosen_gpu.name
+            out.gpu_load_pct = chosen_gpu.load_pct
+            out.gpu_clock_mhz = chosen_gpu.clock_mhz
+            out.gpu_temp_c = chosen_gpu.temp_c
+            out.gpu_power_w = chosen_gpu.power_w
 
         self._finalize_cpu_metrics(out, cpu_temps, cpu_powers, cpu_clocks)
         return out
 
     def _collect_http(self) -> LHMMetrics:
-        data = self._fetch_http_json(timeout=0.35)
+        data = self._fetch_http_json(timeout=0.25)
         if data is not None:
+            self._http_failures = 0
             return self._parse_http_tree(data)
+        self._http_failures += 1
+        if self._http_failures >= 2:
+            # Mark disconnected instead of serving dangerously frozen temps forever
+            self.active = False
+            self.detail = "LHM HTTP disconnected — reconnecting..."
+            self._retry_interval_sec = 2.0
+            return LHMMetrics()
         return self._last_metrics
 
     def _parse_http_tree(self, root: Dict[str, Any]) -> LHMMetrics:
         out = LHMMetrics()
-        cpu_temps: Dict[str, float] = {}
-        cpu_powers: Dict[str, float] = {}
-        cpu_clocks: Dict[str, float] = {}
+        cpu_temps: Dict[str, Tuple[str, float]] = {}
+        cpu_powers: Dict[str, Tuple[str, float]] = {}
+        cpu_clocks: Dict[str, Tuple[str, float]] = {}
+        gpu_nodes: Dict[str, _GPUNodeStats] = {}
+        seq_counter = 0
 
-        def walk(node: Dict[str, Any], hw_kind: Optional[str] = None, category: Optional[str] = None) -> None:
+        def _gpu_key_from_sensor(sensor_id: str, fallback: str) -> str:
+            parts = sensor_id.split("/")
+            if len(parts) >= 3:
+                return f"{parts[1]}/{parts[2]}"
+            return fallback
+
+        def walk(
+            node: Dict[str, Any],
+            hw_kind: Optional[str] = None,
+            category: Optional[str] = None,
+            gpu_group: Optional[str] = None,
+        ) -> None:
+            nonlocal seq_counter
+            seq_counter += 1
             text = str(node.get("Text", ""))
             low = text.lower()
             img = str(node.get("ImageURL", "")).lower()
             sensor_id = str(node.get("SensorId", "")).lower()
+            has_children = bool(node.get("Children"))
 
             # Determine hardware group (SensorId is authoritative in LHM, followed by ImageURL & Text)
             if sensor_id.startswith(("/intelcpu/", "/amdcpu/", "/cpu/")):
                 hw_kind = "cpu"
             elif sensor_id.startswith(("/gpu-", "/nvidiagpu/", "/atigpu/", "/intelgpu/")):
                 hw_kind = "gpu"
-            elif "cpu.png" in img or (node.get("Children") and ("ryzen" in low or "core ultra" in low or "core i" in low or "xeon" in low or "epyc" in low or "processor" in low)):
+            elif "cpu.png" in img or (
+                has_children
+                and any(tok in low for tok in ("ryzen", "core ultra", "core i", "xeon", "epyc", "processor"))
+            ):
                 hw_kind = "cpu"
-            elif any(tok in img for tok in ("nvidia.png", "ati.png", "intel.png")) or (
-                node.get("Children") and any(tok in low for tok in ("geforce", "rtx", "gtx", "radeon", "iris", "uhd graphics", "arc "))
+            elif (
+                any(tok in img for tok in ("nvidia.png", "ati.png"))
+                or (
+                    "intel.png" in img
+                    and has_children
+                    and any(tok in low for tok in ("arc", "iris", "uhd", "hd graphics", "gpu"))
+                )
+                or (
+                    has_children
+                    and any(tok in low for tok in ("geforce", "rtx", "gtx", "radeon", "iris", "uhd graphics", "arc "))
+                )
             ):
                 hw_kind = "gpu"
-                if out.gpu_name is None and node.get("Children") and low not in ("temperatures", "clocks", "load", "powers", "voltages", "data", "factors"):
-                    out.gpu_name = text
+                if has_children and low not in ("temperatures", "clocks", "load", "powers", "voltages", "data", "factors"):
+                    gpu_group = text
+                    if text not in gpu_nodes:
+                        gpu_nodes[text] = _GPUNodeStats(
+                            name=text,
+                            is_discrete=_is_discrete_gpu_name(text),
+                        )
 
             if low in ("temperatures", "clocks", "load", "powers"):
                 category = low
 
-            # Infer category directly from SensorId when available
             eff_cat = category
             if "/temperature/" in sensor_id:
                 eff_cat = "temperatures"
@@ -435,29 +563,48 @@ class LibreHardwareMonitorCollector:
 
             value_str = str(node.get("Value", ""))
             val = _parse_sensor_float(value_str)
-            if val is not None and eff_cat and not node.get("Children"):
+            if val is not None and eff_cat and not has_children:
+                key = sensor_id if sensor_id else f"{text}#{seq_counter}"
                 if hw_kind == "cpu":
                     if eff_cat == "temperatures":
-                        cpu_temps[text] = val
+                        cpu_temps[key] = (text, val)
                     elif eff_cat == "powers":
-                        cpu_powers[text] = val
+                        cpu_powers[key] = (text, val)
                     elif eff_cat == "clocks" and "core" in low and val > 100:
-                        cpu_clocks[text] = round(val, 1)
+                        cpu_clocks[key] = (text, round(val, 1))
                 elif hw_kind == "gpu":
-                    if eff_cat == "temperatures" and ("core" in low or "package" in low or out.gpu_temp_c is None):
-                        out.gpu_temp_c = round(val, 1)
-                    elif eff_cat == "load" and ("core" in low or "d3d 3d" in low or out.gpu_load_pct is None):
-                        out.gpu_load_pct = round(val, 1)
-                    elif eff_cat == "clocks" and ("core" in low or out.gpu_clock_mhz is None):
-                        out.gpu_clock_mhz = round(val, 1)
-                    elif eff_cat == "powers" and ("package" in low or "core" in low or out.gpu_power_w is None):
-                        out.gpu_power_w = round(val, 1)
+                    gkey = gpu_group or _gpu_key_from_sensor(sensor_id, "gpu0")
+                    gstat = gpu_nodes.get(gkey)
+                    if gstat is None:
+                        gstat = _GPUNodeStats(
+                            name=gkey,
+                            is_discrete=_is_discrete_gpu_name(gkey, sensor_id),
+                        )
+                        gpu_nodes[gkey] = gstat
+                    elif _is_discrete_gpu_name(gstat.name, sensor_id):
+                        gstat.is_discrete = True
+                    if eff_cat == "temperatures" and ("core" in low or "package" in low or gstat.temp_c is None):
+                        gstat.temp_c = round(val, 1)
+                    elif eff_cat == "load" and ("core" in low or "d3d 3d" in low or gstat.load_pct is None):
+                        gstat.load_pct = round(val, 1)
+                    elif eff_cat == "clocks" and ("core" in low or gstat.clock_mhz is None):
+                        gstat.clock_mhz = round(val, 1)
+                    elif eff_cat == "powers" and ("package" in low or "core" in low or gstat.power_w is None):
+                        gstat.power_w = round(val, 1)
 
             for child in node.get("Children", []) or []:
                 if isinstance(child, dict):
-                    walk(child, hw_kind, category)
+                    walk(child, hw_kind, category, gpu_group)
 
         walk(root)
+        chosen_gpu = _pick_best_gpu(list(gpu_nodes.values()))
+        if chosen_gpu is not None:
+            out.gpu_name = chosen_gpu.name
+            out.gpu_load_pct = chosen_gpu.load_pct
+            out.gpu_clock_mhz = chosen_gpu.clock_mhz
+            out.gpu_temp_c = chosen_gpu.temp_c
+            out.gpu_power_w = chosen_gpu.power_w
+
         self._finalize_cpu_metrics(out, cpu_temps, cpu_powers, cpu_clocks)
         return out
 
@@ -465,40 +612,52 @@ class LibreHardwareMonitorCollector:
     def _finalize_cpu_metrics(
         cls,
         out: LHMMetrics,
-        cpu_temps: Dict[str, float],
-        cpu_powers: Dict[str, float],
-        cpu_clocks: Dict[str, float],
+        cpu_temps: Dict[str, Tuple[str, float]],
+        cpu_powers: Dict[str, Tuple[str, float]],
+        cpu_clocks: Dict[str, Tuple[str, float]],
     ) -> None:
-        out.cpu_temp_c = cls._select_best_cpu_temp(cpu_temps)
-        out.cpu_power_w = cls._select_best_cpu_power(cpu_powers)
+        out.cpu_temp_c = cls._select_best_cpu_temp(list(cpu_temps.values()))
+        out.cpu_power_w = cls._select_best_cpu_power(list(cpu_powers.values()))
 
-        per_core_clocks = cls._extract_per_core_sensors(cpu_clocks, min_val=100.0, max_val=10000.0, is_clock=True)
-        per_core_temps = cls._extract_per_core_sensors(cpu_temps, min_val=5.0, max_val=130.0, is_clock=False)
+        clock_map, clock_fallback = cls._extract_per_core_sensors_keyed(
+            list(cpu_clocks.values()), min_val=100.0, max_val=10000.0, is_clock=True
+        )
+        temp_map, _ = cls._extract_per_core_sensors_keyed(
+            list(cpu_temps.values()), min_val=5.0, max_val=130.0, is_clock=False
+        )
 
-        if per_core_clocks:
-            vals = [v for _, v in per_core_clocks]
-            out.cpu_per_core_clock_mhz = vals
+        all_keys = sorted(set(clock_map.keys()) | set(temp_map.keys()))
+        if all_keys:
+            out.cpu_core_labels = [
+                (clock_map[k][0] if k in clock_map else temp_map[k][0]) for k in all_keys
+            ]
+            if clock_map:
+                out.cpu_per_core_clock_mhz = [clock_map[k][1] if k in clock_map else None for k in all_keys]
+                valid_clks = [v for v in out.cpu_per_core_clock_mhz if v is not None]
+                if valid_clks:
+                    out.cpu_avg_clock_mhz = round(sum(valid_clks) / len(valid_clks), 1)
+                    out.cpu_max_clock_mhz = round(max(valid_clks), 1)
+            if temp_map:
+                out.cpu_per_core_temp_c = [temp_map[k][1] if k in temp_map else None for k in all_keys]
+        elif clock_fallback:
+            vals = [v for _, v in clock_fallback]
+            out.cpu_per_core_clock_mhz = list(vals)
             out.cpu_avg_clock_mhz = round(sum(vals) / len(vals), 1)
             out.cpu_max_clock_mhz = round(max(vals), 1)
-            out.cpu_core_labels = [lbl for lbl, _ in per_core_clocks]
-
-        if per_core_temps:
-            out.cpu_per_core_temp_c = [v for _, v in per_core_temps]
-            if not out.cpu_core_labels:
-                out.cpu_core_labels = [lbl for lbl, _ in per_core_temps]
+            out.cpu_core_labels = [lbl for lbl, _ in clock_fallback]
 
     @staticmethod
-    def _extract_per_core_sensors(
-        sensors: Dict[str, float],
+    def _extract_per_core_sensors_keyed(
+        sensors: List[Tuple[str, float]],
         min_val: float,
         max_val: float,
         is_clock: bool,
-    ) -> List[Tuple[str, float]]:
-        """Extract ordered individual per-core readings, excluding summary/distance sensors."""
+    ) -> Tuple[Dict[Tuple[int, int], Tuple[str, float]], List[Tuple[str, float]]]:
+        """Extract per-core readings keyed by (tier, core_num) for exact clock/temp alignment."""
         excluded = ("distance", "tjmax", "average", "avg", "max", "min", "tctl", "tdie", "package", "effective", "bus")
-        matched: List[Tuple[Tuple[int, int, str], str, float]] = []
+        matched: Dict[Tuple[int, int], Tuple[str, float]] = {}
         fallback: List[Tuple[str, float]] = []
-        for name, val in sensors.items():
+        for name, val in sensors:
             if not (min_val < val < max_val):
                 continue
             low = name.lower()
@@ -506,22 +665,21 @@ class LibreHardwareMonitorCollector:
                 continue
             if any(tok in low for tok in excluded):
                 continue
-            num_match = re.search(r"(\d+)", name)
+            num_match = _CORE_NUM_RE.search(name) or _ANY_NUM_RE.search(name)
             if num_match:
                 num = int(num_match.group(1))
-                # Sort P-cores before E-cores before generic cores
                 tier = 0 if "p-core" in low else (1 if "e-core" in low else 2)
+                key = (tier, num)
+                if key in matched:
+                    continue
                 short_lbl = re.sub(r"^cpu\s+", "", name.strip(), flags=re.IGNORECASE)
-                matched.append(((tier, num, low), short_lbl, round(val, 1)))
+                matched[key] = (short_lbl, round(val, 1))
             elif is_clock:
                 fallback.append((name.strip(), round(val, 1)))
-        if matched:
-            matched.sort(key=lambda item: item[0])
-            return [(lbl, val) for _, lbl, val in matched]
-        return fallback
+        return matched, fallback
 
     @staticmethod
-    def _select_best_cpu_power(cpu_powers: Dict[str, float]) -> Optional[float]:
+    def _select_best_cpu_power(cpu_powers: List[Tuple[str, float]]) -> Optional[float]:
         if not cpu_powers:
             return None
         preferred = (
@@ -532,16 +690,16 @@ class LibreHardwareMonitorCollector:
             "cpu cores",
             "cores",
         )
-        lowered = {k.lower(): v for k, v in cpu_powers.items()}
+        lowered = [(k.lower(), v) for k, v in cpu_powers]
         for key in preferred:
-            for name, val in lowered.items():
+            for name, val in lowered:
                 if key in name and 0.0 < val < 600.0:
                     return round(val, 1)
-        valid = [v for v in cpu_powers.values() if 0.0 < v < 600.0]
+        valid = [v for _, v in cpu_powers if 0.0 < v < 600.0]
         return round(max(valid), 1) if valid else None
 
     @staticmethod
-    def _select_best_cpu_temp(cpu_temps: Dict[str, float]) -> Optional[float]:
+    def _select_best_cpu_temp(cpu_temps: List[Tuple[str, float]]) -> Optional[float]:
         if not cpu_temps:
             return None
         preferred = (
@@ -553,12 +711,12 @@ class LibreHardwareMonitorCollector:
             "core average",
             "ccd1",
         )
-        lowered = {k.lower(): v for k, v in cpu_temps.items()}
+        lowered = [(k.lower(), v) for k, v in cpu_temps]
         for key in preferred:
-            for name, val in lowered.items():
+            for name, val in lowered:
                 if key in name and 5.0 < val < 130.0:
                     return round(val, 1)
-        valid = [v for v in cpu_temps.values() if 5.0 < v < 130.0]
+        valid = [v for _, v in cpu_temps if 5.0 < v < 130.0]
         return round(max(valid), 1) if valid else None
 
     @property

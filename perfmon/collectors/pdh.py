@@ -8,9 +8,12 @@ with near-zero overhead and no Administrator privileges required.
 from __future__ import annotations
 
 import ctypes
+import re
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
+
+_LUID_RE = re.compile(r"(luid_0x[0-9a-f]+_0x[0-9a-f]+)", re.IGNORECASE)
 
 
 PDH_FMT_DOUBLE = 0x00000200
@@ -52,6 +55,7 @@ class WindowsPDHCollector:
         self.active = False
         self.detail = "Not initialized"
         self._include_gpu_fallback = include_gpu_fallback
+        self.gpu_3d_counter_registered = False
         self._init_pdh()
 
     def _init_pdh(self) -> None:
@@ -118,6 +122,7 @@ class WindowsPDHCollector:
             rc = add_fn(self._query, r"\GPU Engine(*engtype_3D)\Utilization Percentage", None, ctypes.byref(handle))
             if rc == ERROR_SUCCESS:
                 self._wildcard_counters["gpu_3d"] = handle
+                self.gpu_3d_counter_registered = True
                 added.append("gpu_3d")
 
         if not self._counters and not self._wildcard_counters:
@@ -163,6 +168,22 @@ class WindowsPDHCollector:
             return None
 
         items = ctypes.cast(raw_buf, ctypes.POINTER(PDH_FMT_COUNTERVALUE_ITEM_W))
+        if key == "gpu_3d":
+            # Group by adapter LUID so hybrid iGPU + dGPU laptops aren't summed together
+            per_luid: Dict[str, float] = {}
+            for i in range(item_count.value):
+                item = items[i]
+                if item.FmtValue.CStatus in (0, 1):
+                    val = max(0.0, float(item.FmtValue.doubleValue))
+                    name = item.szName or ""
+                    m = _LUID_RE.search(name)
+                    luid = m.group(1).lower() if m else "default"
+                    per_luid[luid] = per_luid.get(luid, 0.0) + val
+            if not per_luid:
+                return None
+            total = max(per_luid.values())
+            return min(100.0, total) if clamp_100 else total
+
         total = 0.0
         for i in range(item_count.value):
             item = items[i]

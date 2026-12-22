@@ -10,18 +10,21 @@ Bezier telemetry area chart, a lag-spike activity feed, and full in-app Settings
 from __future__ import annotations
 
 import html
+import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
+import weakref
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Deque, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,20 +37,25 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from .. import __version__
 from ..collectors.manager import TelemetryCollectorManager
-from ..config import AppConfig, DetectionThresholds, ExternalSourcesConfig, PollingConfig
+from ..collectors.system import set_process_below_normal_priority
+from ..config import AppConfig, DetectionThresholds, ExternalSourcesConfig, PollingConfig, RecordingConfig
 from ..core.buffer import TelemetryRingBuffer
 from ..core.detector import LagSpikeDetector
+from ..core.io_utils import log_exception
 from ..core.logger import SpikeLogger
 from ..core.recorder import (
     ComparisonRow,
@@ -70,10 +78,11 @@ from ..core.stress import (
 )
 from ..models import Severity, SpikeEvent, TelemetrySample
 from .dpi import apply_modern_window_chrome, enable_dpi_awareness
-from .hud import InGameOverlayWindow
+from .hotkey import GlobalHotkeyManager, parse_hotkey_string, play_recording_audio_cue
+from .hud import InGameOverlayWindow, clamp_to_visible_screens
 from .rtss_osd import RTSSOverlayController
 from .stress_runner import StressRunnerWindow
-from .tokens import CozyTheme, GAP_BENTO, get_theme, make_qfont, pick_font
+from .tokens import CozyTheme, GAP_BENTO, get_theme, make_qfont, resolve_ui_fonts
 from .widgets import (
     CozyCard,
     CozyIconBadge,
@@ -156,6 +165,20 @@ class _CoreTileRefs:
     load_lbl: QLabel
 
 
+class _TelemetryWorker(QThread):
+    """Low-priority QThread executing the background telemetry polling loop."""
+
+    sampleReady = Signal()
+
+    def __init__(self, loop_fn: Callable[[Callable[[], None]], None], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._loop_fn = loop_fn
+        self.setObjectName("TelemetryWorker")
+
+    def run(self) -> None:
+        self._loop_fn(self.sampleReady.emit)
+
+
 class PerformanceMonitorApp:
     """Normal desktop Base App that quietly monitors performance and manages the optional overlay."""
 
@@ -167,6 +190,7 @@ class PerformanceMonitorApp:
         overlay_override: Optional[bool] = None,
     ) -> None:
         enable_dpi_awareness()
+        set_process_below_normal_priority()
 
         self.config = config
         self.config_path = config_path
@@ -190,19 +214,32 @@ class PerformanceMonitorApp:
             thresholds=config.thresholds,
             enable_hw_only_alerts=config.enable_hw_only_alerts,
         )
-        self._logger = SpikeLogger(config.log_dir)
+        self._logger = SpikeLogger(config.log_dir, write_disk=(self.config.ui.run_mode != "demo"))
         self._recorder = SessionRecorder()
         self._record_lock = threading.Lock()
         self._completed_summary: Optional[RecordingSummary] = None
+        self._stress_completed_summary: Optional[RecordingSummary] = None
         self._last_record_summary: Optional[RecordingSummary] = None
-        self._stress_store = StressLeaderboardStore(Path(self.config.log_dir).resolve().parent / "stress_results.json")
+        log_dir_resolved = Path(self.config.log_dir).resolve()
+        new_stress_path = log_dir_resolved / "stress_results.json"
+        legacy_stress_path = log_dir_resolved.parent / "stress_results.json"
+        stress_path = (
+            legacy_stress_path
+            if (not new_stress_path.exists() and legacy_stress_path.is_file() and log_dir_resolved.parent.name.lower() == "perfmon")
+            else new_stress_path
+        )
+        self._stress_store = StressLeaderboardStore(stress_path)
         self._active_stress_runner: Optional[StressRunnerWindow] = None
         self._stress_owns_recording: bool = False
+        self._hotkey_recording_active: bool = False
+        self._paused_started_mono: Optional[float] = None
+        self._lb_dirty: bool = True
 
         self._queue: "queue.Queue[Tuple[TelemetrySample, Optional[SpikeEvent]]]" = queue.Queue(maxsize=32)
         self._stop_event = threading.Event()
         self._paused = False
-        self._worker: Optional[threading.Thread] = None
+        self._worker: Optional[_TelemetryWorker] = None
+        self._orphan_workers: List[Tuple[_TelemetryWorker, Optional[TelemetryCollectorManager]]] = []
 
         self._history: Deque[TelemetrySample] = deque(maxlen=80)
         self._last_sample: Optional[TelemetrySample] = None
@@ -210,8 +247,10 @@ class PerformanceMonitorApp:
         self._recent_events: Deque[SpikeEvent] = deque(maxlen=60)
         self._spike_count: int = 0
         self._last_spike_severity: Optional[Severity] = None
-        self._label_cache: dict[int, Tuple[str, str]] = {}
-        self._pill_cache: dict[int, Tuple[str, str, str]] = {}
+        self._label_cache: "weakref.WeakKeyDictionary[QLabel, Tuple[str, str]]" = weakref.WeakKeyDictionary()
+        self._pill_cache: "weakref.WeakKeyDictionary[QLabel, Tuple[str, str, str]]" = weakref.WeakKeyDictionary()
+        self._header_state_cache: Optional[Tuple] = None
+        self._tray_icon: Optional[QSystemTrayIcon] = None
 
         # Chart series visibility
         self._show_ft = True
@@ -236,12 +275,14 @@ class PerformanceMonitorApp:
         self.window.setWindowTitle("PerfMon")
         self.window.setMinimumSize(700, 520)
         self.window.resize(config.ui.window_width, config.ui.window_height)
-        self.window.move(config.ui.window_x, config.ui.window_y)
+        wx, wy = clamp_to_visible_screens(
+            config.ui.window_x, config.ui.window_y, config.ui.window_width, config.ui.window_height
+        )
+        self.window.move(wx, wy)
 
         # Paired Cozy Atelier typography (display + clean sans + tabular mono)
-        f_disp = pick_font(["Fraunces", "Plus Jakarta Sans", "Georgia"], fallback="Georgia")
-        f_sans = pick_font(["Inter", "DM Sans", "Segoe UI Variable Text", "Segoe UI"], fallback="Segoe UI")
-        f_mono = pick_font(["Cascadia Mono", "Consolas"], fallback="Consolas")
+        f_disp, f_sans, f_mono = resolve_ui_fonts()
+        self._font_mono_name = f_mono
 
         self._f_brand = make_qfont(f_disp, 17, bold=True)
         self._f_section = make_qfont(f_disp, 14, bold=True)
@@ -267,26 +308,37 @@ class PerformanceMonitorApp:
             on_position_changed=self._on_overlay_moved,
         )
         self.rtss_osd = RTSSOverlayController()
+        self._hotkey_mgr = GlobalHotkeyManager(self._qt_app, self._on_record_hotkey_triggered)
 
         self._active_page = "overview"
         self._build_ui()
         self._apply_theme()
         self._sync_settings_from_config()
+        self._apply_record_hotkey()
         self._start_collector()
 
         self._sync_overlay_backend()
         self._refresh_header_state()
 
-        # Live UI drain timer (120 ms)
+        # Debounced config save timer (used by opacity slider drags)
+        self._save_debounce_timer = QTimer(self.window)
+        self._save_debounce_timer.setSingleShot(True)
+        self._save_debounce_timer.setInterval(300)
+        self._save_debounce_timer.timeout.connect(self._flush_pending_config_save)
+        self._pending_config_save = False
+
+        # Gentle UI heartbeat timer (1s) for recording countdown; live telemetry arrives via Signal
         self._drain_timer = QTimer(self.window)
-        self._drain_timer.setInterval(120)
-        self._drain_timer.timeout.connect(self._drain_queue)
+        self._drain_timer.setInterval(1000)
+        self._drain_timer.timeout.connect(self._on_ui_heartbeat)
         self._drain_timer.start()
 
         # Toast clear timer
         self._toast_timer = QTimer(self.window)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(lambda: self._settings_toast.setText(""))
+
+        self._init_system_tray()
 
     # ------------------------------------------------------------------
     # Theme Helpers & Global Token QSS
@@ -448,9 +500,11 @@ class PerformanceMonitorApp:
                 f"border: 1px solid {t.border_warm}; border-radius: 10px; padding: 6px 10px;"
             )
         self._update_rtss_status_label()
+        self._update_record_hotkey_status_label()
 
         self._label_cache.clear()
         self._pill_cache.clear()
+        self._header_state_cache = None
         self._refresh_header_state()
         self._update_status_footer()
         if self._last_sample is not None:
@@ -460,7 +514,10 @@ class PerformanceMonitorApp:
             for kpi in (self._fps_kpi, self._cpu_kpi, self._gpu_kpi, self._ram_kpi):
                 self._set_pill(kpi.pill, "--", t.bg_recessed, t.text_muted)
         self._apply_full_page_theme()
-        self._refresh_stress_leaderboard()
+        if self._active_page == "stress":
+            self._refresh_stress_leaderboard()
+        else:
+            self._lb_dirty = True
 
     def _update_legend_styles(self) -> None:
         t = self._theme
@@ -642,19 +699,55 @@ class PerformanceMonitorApp:
                 except Exception:
                     pass
 
+    def _init_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        try:
+            icon = self.window.windowIcon()
+            if icon.isNull():
+                return
+            tray = QSystemTrayIcon(icon, self.window)
+            tray.setToolTip("PerfMon — Performance Monitor")
+            menu = QMenu(self.window)
+            act_show = menu.addAction("Show / Restore PerfMon")
+            act_show.triggered.connect(lambda: (self.window.showNormal(), self.window.raise_(), self.window.activateWindow()))
+            act_ov = menu.addAction("Toggle In-Game Overlay")
+            act_ov.triggered.connect(self._toggle_overlay_button)
+            menu.addSeparator()
+            act_quit = menu.addAction("Quit PerfMon")
+            act_quit.triggered.connect(self.close)
+            tray.setContextMenu(menu)
+            tray.activated.connect(
+                lambda reason: (self.window.showNormal(), self.window.raise_(), self.window.activateWindow())
+                if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+                else None
+            )
+            tray.show()
+            self._tray_icon = tray
+        except Exception:
+            self._tray_icon = None
+
     def _switch_page(self, page: str) -> None:
         self._active_page = page
         if page == "settings":
             self._pages.setCurrentWidget(self._page_settings)
+            self._update_rtss_status_label()
+            self._update_record_hotkey_status_label()
         elif page == "stress":
             self._pages.setCurrentWidget(self._page_stress)
-            self._refresh_stress_leaderboard()
+            if self._lb_dirty:
+                self._refresh_stress_leaderboard()
         elif page == "full":
             self._pages.setCurrentWidget(self._page_full)
             if self._last_sample is not None:
                 self._render_full_view(self._last_sample)
         else:
             self._pages.setCurrentWidget(self._page_overview)
+            if self._last_sample is not None:
+                self._render_kpis(self._last_sample)
+            if self.config.ui.show_graph:
+                self._render_graph()
+            self._update_status_footer()
         self._nav_seg.setValue(page, emit=False)
 
     # ------------------------------------------------------------------
@@ -780,6 +873,11 @@ class PerformanceMonitorApp:
         self._mode_footer_lbl.setFont(self._f_xs)
         self._muted_labels.append(self._mode_footer_lbl)
         footer_lay.addWidget(self._mode_footer_lbl)
+
+        self._version_footer_lbl = QLabel(f"v{__version__}", self._page_overview)
+        self._version_footer_lbl.setFont(self._f_mono_sm)
+        self._muted_labels.append(self._version_footer_lbl)
+        footer_lay.addWidget(self._version_footer_lbl)
 
         lay.addLayout(footer_lay)
 
@@ -1112,10 +1210,10 @@ class PerformanceMonitorApp:
             self._set_lbl(self._full_tot_pwr_val, "-- W", t.text_muted)
             self._set_lbl(self._full_tot_pwr_sub, "CPU + GPU Draw", t.text_muted)
 
-        clks = s.cpu_per_core_clock_mhz
-        tmps = s.cpu_per_core_temp_c
+        tmps = [v for v in s.cpu_per_core_temp_c if v is not None]
+        clks = [v for v in s.cpu_per_core_clock_mhz if v is not None]
         loads = s.cpu_per_core_pct
-        core_count = max(len(clks), len(tmps))
+        core_count = max(len(s.cpu_per_core_clock_mhz), len(s.cpu_per_core_temp_c))
 
         if core_count == 0:
             self._set_lbl(self._full_spread_val, "--", t.text_muted)
@@ -1149,10 +1247,14 @@ class PerformanceMonitorApp:
         self._full_cores_wrap.setVisible(True)
         self._ensure_core_tiles(core_count)
 
-        hottest_idx = max(range(len(tmps)), key=lambda i: tmps[i]) if len(tmps) >= 2 else -1
+        raw_tmps = s.cpu_per_core_temp_c
+        raw_clks = s.cpu_per_core_clock_mhz
+        valid_tmp_idx = [i for i, v in enumerate(raw_tmps) if v is not None]
+        valid_clk_idx = [i for i, v in enumerate(raw_clks) if v is not None]
+        hottest_idx = max(valid_tmp_idx, key=lambda i: raw_tmps[i] or -1e9) if len(valid_tmp_idx) >= 2 else -1
         temp_spread = (max(tmps) - min(tmps)) if len(tmps) >= 2 else 0.0
-        slowest_idx = min(range(len(clks)), key=lambda i: clks[i]) if len(clks) >= 2 else -1
-        fastest_idx = max(range(len(clks)), key=lambda i: clks[i]) if len(clks) >= 2 else -1
+        slowest_idx = min(valid_clk_idx, key=lambda i: raw_clks[i] or 1e9) if len(valid_clk_idx) >= 2 else -1
+        fastest_idx = max(valid_clk_idx, key=lambda i: raw_clks[i] or -1e9) if len(valid_clk_idx) >= 2 else -1
         clk_spread = (max(clks) - min(clks)) if len(clks) >= 2 else 0.0
 
         cpu_crit = self.config.thresholds.cpu_thermal_temp_c
@@ -1163,27 +1265,33 @@ class PerformanceMonitorApp:
             lbl = s.cpu_core_labels[idx] if idx < len(s.cpu_core_labels) else f"Core #{idx + 1}"
             self._set_lbl(tile.name_lbl, lbl, t.text_primary)
 
-            # Badge: prioritize Hottest (>2°C spread), then Slowest (>150 MHz spread), then Peak
-            if idx == hottest_idx and temp_spread >= 2.0:
+            is_hot = idx == hottest_idx and temp_spread >= 2.0
+            is_slow = idx == slowest_idx and clk_spread >= 150.0
+            is_peak = idx == fastest_idx and clk_spread >= 150.0
+            if is_hot and is_slow:
+                tile.badge_lbl.setVisible(True)
+                self._set_pill(tile.badge_lbl, "HOT · SLOW", t.accent_clay_soft, t.accent_clay)
+            elif is_hot:
                 tile.badge_lbl.setVisible(True)
                 self._set_pill(tile.badge_lbl, "HOTTEST", t.accent_clay_soft, t.accent_clay)
-            elif idx == slowest_idx and clk_spread >= 150.0:
+            elif is_slow:
                 tile.badge_lbl.setVisible(True)
                 self._set_pill(tile.badge_lbl, "SLOWEST", t.accent_ochre_soft, t.accent_ochre)
-            elif idx == fastest_idx and clk_spread >= 150.0:
+            elif is_peak:
                 tile.badge_lbl.setVisible(True)
                 self._set_pill(tile.badge_lbl, "PEAK", t.accent_sage_soft, t.accent_sage)
             else:
                 tile.badge_lbl.setVisible(False)
 
-            if idx < len(clks):
-                clk_col = t.accent_ochre if (idx == slowest_idx and clk_spread >= 150.0) else t.text_primary
-                self._set_lbl(tile.clock_lbl, f"{clks[idx] / 1000.0:.2f} GHz", clk_col)
+            clk_val = raw_clks[idx] if idx < len(raw_clks) else None
+            if clk_val is not None:
+                clk_col = t.accent_ochre if is_slow else t.text_primary
+                self._set_lbl(tile.clock_lbl, f"{clk_val / 1000.0:.2f} GHz", clk_col)
             else:
                 self._set_lbl(tile.clock_lbl, "-- GHz", t.text_muted)
 
-            if idx < len(tmps):
-                tv = tmps[idx]
+            tv = raw_tmps[idx] if idx < len(raw_tmps) else None
+            if tv is not None:
                 t_col = _metric_color(tv, 78.0, cpu_crit, t)
                 self._set_lbl(tile.temp_lbl, f"{tv:.1f} °C", t_col)
             else:
@@ -1349,8 +1457,17 @@ class PerformanceMonitorApp:
         lb_title_col.addWidget(lb_sub)
         lb_hdr.addLayout(lb_title_col, 1)
 
+        self._sw_stress_thermal_guard = self._add_switch_row(
+            cfg_card,
+            cfg_lay,
+            "Thermal Safety Auto-Stop",
+            "Automatically stop the stress test if CPU ≥ 98 °C or GPU ≥ 92 °C",
+            variant="sage",
+        )
+        self._sw_stress_thermal_guard.setCheckedSilent(True)
+
         self._seg_lb_filter = SegmentedControl(
-            options=[("all", "All"), ("multi_gpu", "Multi+GPU"), ("multi", "Multi"), ("single", "1-Core")],
+            options=[("all", "All"), ("multi_gpu", "Multi+GPU"), ("multi", "Multi"), ("single_gpu", "1C+GPU"), ("single", "1-Core")],
             initial="all",
             theme=t,
             font=self._f_xs_bold,
@@ -1387,6 +1504,9 @@ class PerformanceMonitorApp:
         except ValueError:
             QMessageBox.warning(self.window, "Invalid Duration", "Please enter a valid number for stress test duration.")
             return
+        if not math.isfinite(raw_val):
+            QMessageBox.warning(self.window, "Invalid Duration", "Please enter a finite number for stress test duration.")
+            return
 
         secs = int(round(raw_val * 60.0)) if self._seg_stress_unit.value() == "min" else int(round(raw_val))
         if secs < MIN_STRESS_SECONDS or secs > MAX_STRESS_SECONDS:
@@ -1397,19 +1517,40 @@ class PerformanceMonitorApp:
             )
             return
 
+        with self._record_lock:
+            manual_rec_active = self._recorder.recording and not self._stress_owns_recording
+        if manual_rec_active:
+            ans = QMessageBox.question(
+                self.window,
+                "Recording in Progress",
+                "A benchmark recording is currently running. Stop & save it first before starting the stress test?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            prev = self.stop_recording()
+            if prev is not None and prev.sample_count > 0:
+                self._auto_save_recording_csv(prev)
+                self._last_record_summary = prev
+
+        guard_on = self._sw_stress_thermal_guard.isChecked()
         cfg = StressTestConfig(
             name=self._ed_stress_name.text().strip(),
             duration_sec=secs,
             single_core=(self._seg_stress_cpu.value() == "single"),
             enable_gpu=self._sw_stress_gpu.isChecked(),
             gpu_resolution=self._seg_stress_res.value() or "1080p",
+            max_cpu_temp_c=98.0 if guard_on else None,
+            max_gpu_temp_c=92.0 if guard_on else None,
         )
         self.launch_stress_test(cfg)
 
     def launch_stress_test(self, cfg: StressTestConfig) -> StressRunnerWindow:
         """Open the dedicated StressRunnerWindow and begin the timed stress test + auto-recording."""
         def _start_rec(c: StressTestConfig) -> None:
-            self._stress_owns_recording = True
+            with self._record_lock:
+                self._stress_completed_summary = None
+                self._stress_owns_recording = True
             # Pad recorder target slightly so the StressRunnerWindow stops it cleanly at exact completion
             self.start_recording(
                 duration_seconds=min(MAX_RECORD_SECONDS, c.duration_sec + 30),
@@ -1418,7 +1559,11 @@ class PerformanceMonitorApp:
 
         def _stop_rec() -> Tuple[Optional[RecordingSummary], Optional[Path]]:
             summary = self.stop_recording()
-            self._stress_owns_recording = False
+            with self._record_lock:
+                if summary is None and self._stress_completed_summary is not None:
+                    summary = self._stress_completed_summary
+                self._stress_completed_summary = None
+                self._stress_owns_recording = False
             saved: Optional[Path] = None
             if summary is not None and summary.sample_count > 0:
                 saved = self._auto_save_recording_csv(summary)
@@ -1459,6 +1604,7 @@ class PerformanceMonitorApp:
     ) -> None:
         t = self._theme
         dlg = QDialog(self.window)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.setWindowTitle("Stress Test Results")
         dlg.setModal(False)
         dlg.resize(520, 470)
@@ -1513,8 +1659,13 @@ class PerformanceMonitorApp:
 
         # Thermal & power telemetry summary
         details: List[str] = []
+        if result.aborted_reason:
+            details.append(f"⚠ {result.aborted_reason}")
+        if result.gpu_error:
+            details.append(f"⚠ GPU Shader Error: {result.gpu_error}")
         if result.cpu_temp_avg_c is not None:
-            details.append(f"CPU Temp: {result.cpu_temp_avg_c:.1f} °C avg / {result.cpu_temp_max_c:.1f} °C max")
+            max_s = f" / {result.cpu_temp_max_c:.1f} °C max" if result.cpu_temp_max_c is not None else ""
+            details.append(f"CPU Temp: {result.cpu_temp_avg_c:.1f} °C avg{max_s}")
         if result.cpu_power_avg_w is not None:
             details.append(f"CPU Power: {result.cpu_power_avg_w:.1f} W avg")
         if result.cpu_clock_avg_mhz is not None:
@@ -1523,10 +1674,11 @@ class PerformanceMonitorApp:
         if result.hottest_core:
             details.append(f"Hottest Core: {result.hottest_core}")
         if result.gpu_enabled and result.gpu_avg_fps is not None:
-            res_str = result.gpu_resolution or "720p"
+            res_str = result.gpu_resolution or "1080p"
             details.append(f"GPU Shader: {result.gpu_avg_fps:.1f} FPS avg ({res_str})")
         if result.gpu_temp_avg_c is not None:
-            details.append(f"GPU Temp: {result.gpu_temp_avg_c:.1f} °C avg / {result.gpu_temp_max_c:.1f} °C max")
+            gmax_s = f" / {result.gpu_temp_max_c:.1f} °C max" if result.gpu_temp_max_c is not None else ""
+            details.append(f"GPU Temp: {result.gpu_temp_avg_c:.1f} °C avg{gmax_s}")
         if result.gpu_power_avg_w is not None:
             details.append(f"GPU Power: {result.gpu_power_avg_w:.1f} W avg")
         if saved_csv is not None:
@@ -1591,6 +1743,7 @@ class PerformanceMonitorApp:
     def _refresh_stress_leaderboard(self) -> None:
         if not hasattr(self, "_lb_rows_lay"):
             return
+        self._lb_dirty = False
         # Clear existing row widgets
         while self._lb_rows_lay.count():
             item = self._lb_rows_lay.takeAt(0)
@@ -1676,7 +1829,9 @@ class PerformanceMonitorApp:
             tot_lbl.setStyleSheet(f"color: {t.accent_terracotta if rank_idx == 1 else t.text_primary}; background: transparent; border: none;")
             sc_col.addWidget(tot_lbl)
 
-            sub_sc = f"CPU {res.cpu_score:,}" + (f" · GPU {res.gpu_score:,}" if res.gpu_enabled else "")
+            sub_sc = f"CPU {res.cpu_score:,}" + (
+                (" · GPU ERR" if res.gpu_error else f" · GPU {res.gpu_score:,}") if res.gpu_enabled else ""
+            )
             sub_sc_lbl = QLabel(sub_sc, row_frame)
             sub_sc_lbl.setFont(self._f_xs)
             sub_sc_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -1927,13 +2082,112 @@ class PerformanceMonitorApp:
         self._secondary_labels.append(privacy_lbl)
         s2_lay.addWidget(privacy_lbl)
 
-        # --- Section 2b: Benchmark Recordings & Compare ---
+        # --- Section 2b: Benchmark Recordings, Hotkey & Default Run ---
         s_rec_card, s_rec_lay = self._make_section_card(
             body,
             "Benchmark Recordings",
-            "Recorded CSV & JSON benchmark runs saved locally for side-by-side comparison",
+            "Configure your default quick-record run, global hotkey, and compare exported runs",
         )
         body_lay.addWidget(s_rec_card)
+
+        # Record Hotkey row
+        hk_row = QHBoxLayout()
+        hk_row.setContentsMargins(0, 4, 0, 2)
+        hk_row.setSpacing(8)
+
+        hk_lbl = QLabel("Record Hotkey", s_rec_card)
+        hk_lbl.setFont(self._f_sm)
+        self._primary_labels.append(hk_lbl)
+        hk_row.addWidget(hk_lbl)
+        hk_row.addStretch(1)
+
+        self._ed_rec_hotkey = QLineEdit(s_rec_card)
+        self._ed_rec_hotkey.setFont(self._f_mono_sm)
+        self._ed_rec_hotkey.setFixedWidth(140)
+        self._ed_rec_hotkey.setPlaceholderText("Ctrl+Alt+F10")
+
+        for preset in ("Ctrl+Alt+F10", "Ctrl+Shift+F9", "Ctrl+Shift+R", "Alt+F9", "Off"):
+            p_btn = CozyPillButton(preset, theme=t, variant="recessed", font=self._f_xs, pad_x=9, pad_y=4, parent=s_rec_card)
+            p_btn.clicked.connect(lambda _c=False, k=preset: self._ed_rec_hotkey.setText(k))
+            self._pill_buttons.append(p_btn)
+            hk_row.addWidget(p_btn)
+
+        hk_row.addSpacing(4)
+        hk_row.addWidget(self._ed_rec_hotkey)
+        s_rec_lay.addLayout(hk_row)
+
+        self._rec_hotkey_status_lbl = QLabel("○ Hotkey disabled", s_rec_card)
+        self._rec_hotkey_status_lbl.setFont(self._f_xs)
+        s_rec_lay.addWidget(self._rec_hotkey_status_lbl)
+
+        self._ed_rec_default_label = self._add_input_row(
+            s_rec_card,
+            s_rec_lay,
+            "Default Run Label",
+            hint="Applied automatically when started via hotkey (and pre-filled in Record dialog)",
+        )
+        self._ed_rec_default_label.setPlaceholderText("e.g. High Preset + DLSS Quality")
+
+        # Default Duration row
+        rec_dur_row = QHBoxLayout()
+        rec_dur_row.setContentsMargins(0, 6, 0, 6)
+        rec_dur_row.setSpacing(8)
+
+        rec_dur_lbl = QLabel("Default Duration", s_rec_card)
+        rec_dur_lbl.setFont(self._f_sm)
+        self._primary_labels.append(rec_dur_lbl)
+        rec_dur_row.addWidget(rec_dur_lbl)
+        rec_dur_row.addStretch(1)
+
+        self._ed_rec_default_dur = QLineEdit("60", s_rec_card)
+        self._ed_rec_default_dur.setFont(self._f_mono_sm)
+        self._ed_rec_default_dur.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._ed_rec_default_dur.setFixedWidth(64)
+
+        self._seg_rec_default_unit = SegmentedControl(
+            options=[("sec", "Sec"), ("min", "Min")],
+            initial="sec",
+            theme=t,
+            font=self._f_xs_bold,
+            accent_active=True,
+            parent=s_rec_card,
+        )
+        self._segmented_controls.append(self._seg_rec_default_unit)
+
+        for p_lbl, p_val, p_unit in [("30s", "30", "sec"), ("60s", "60", "sec"), ("5m", "5", "min"), ("10m", "10", "min"), ("15m", "15", "min")]:
+            b = CozyPillButton(p_lbl, theme=t, variant="recessed", font=self._f_xs_bold, pad_x=10, pad_y=4, parent=s_rec_card)
+            b.clicked.connect(
+                lambda _c=False, v=p_val, u=p_unit: (self._ed_rec_default_dur.setText(v), self._seg_rec_default_unit.setValue(u))
+            )
+            self._pill_buttons.append(b)
+            rec_dur_row.addWidget(b)
+
+        rec_dur_row.addSpacing(4)
+        rec_dur_row.addWidget(self._ed_rec_default_dur)
+        rec_dur_row.addWidget(self._seg_rec_default_unit)
+        s_rec_lay.addLayout(rec_dur_row)
+
+        self._sw_rec_popup_hotkey = self._add_switch_row(
+            s_rec_card,
+            s_rec_lay,
+            "Show Summary Popup on Hotkey Stop",
+            "Keep off to avoid stealing focus or minimizing fullscreen games",
+            variant="sage",
+        )
+        self._sw_rec_popup_hotkey.setCheckedSilent(False)
+
+        self._sw_rec_audio_alerts = self._add_switch_row(
+            s_rec_card,
+            s_rec_lay,
+            "Recording Audio Alerts",
+            "Play start/stop sound cues when using the recording hotkey",
+            variant="sage",
+        )
+        self._sw_rec_audio_alerts.setCheckedSilent(False)
+
+        s_rec_lay.addSpacing(6)
+        s_rec_lay.addWidget(self._make_divider(s_rec_card))
+        s_rec_lay.addSpacing(8)
 
         rec_dir_lbl = QLabel("Export Location", s_rec_card)
         rec_dir_lbl.setFont(self._f_xs_bold)
@@ -2003,17 +2257,24 @@ class PerformanceMonitorApp:
             ("slow_ms", "Slow Poll (ms)"),
             ("buf_sec", "Buffer Window (s)"),
             ("cooldown", "Spike Cooldown (s)"),
+            ("hw_cooldown", "HW Alert Cooldown (s)"),
             ("ft_mult", "Frame-Time Mult (×)"),
             ("ft_min", "Frame-Time Floor (ms)"),
+            ("gpu_bn", "GPU Bottleneck (%)"),
+            ("gpu_starv_prev", "GPU Stall Prev Avg (%)"),
+            ("gpu_starv_drop", "GPU Stall Drop (pts)"),
         ]
         right_fields = [
             ("cpu_temp", "CPU Thermal (°C)"),
             ("cpu_drop", "CPU Clock Drop (%)"),
+            ("cpu_min_load", "CPU Therm Min Load (%)"),
             ("gpu_temp", "GPU Thermal (°C)"),
             ("gpu_drop", "GPU Clock Drop (%)"),
+            ("gpu_min_load", "GPU Therm Min Load (%)"),
             ("core_sat", "Single-Core Sat (%)"),
             ("ram_pct", "RAM High (%)"),
             ("page_reads", "Page Reads/sec"),
+            ("pr_mult", "Page Reads Mult (×)"),
         ]
         self._num_edits: dict[str, QLineEdit] = {}
         for row_idx, (key, label) in enumerate(left_fields):
@@ -2047,6 +2308,11 @@ class PerformanceMonitorApp:
         self._settings_toast.setFont(self._f_sm_bold)
         actions_lay.addWidget(self._settings_toast)
         actions_lay.addStretch(1)
+
+        self._settings_version_lbl = QLabel(f"PerfMon v{__version__}", body)
+        self._settings_version_lbl.setFont(self._f_mono_sm)
+        self._muted_labels.append(self._settings_version_lbl)
+        actions_lay.addWidget(self._settings_version_lbl)
 
         body_lay.addLayout(actions_lay)
         body_lay.addStretch(1)
@@ -2102,6 +2368,7 @@ class PerformanceMonitorApp:
         row.addLayout(text_col, 1)
 
         sw = ToggleSwitch(checked=False, theme=self._theme, variant=variant, parent=parent)
+        sw.setAccessibleName(title)
         if command is not None:
             sw.toggled.connect(lambda _chk: command())
         self._switches.append(sw)
@@ -2222,12 +2489,32 @@ class PerformanceMonitorApp:
         self._num_edits["ft_min"].setText(str(t.frame_time_abs_min_ms))
         self._num_edits["cpu_temp"].setText(str(t.cpu_thermal_temp_c))
         self._num_edits["cpu_drop"].setText(str(t.cpu_clock_drop_pct))
+        self._num_edits["cpu_min_load"].setText(str(t.cpu_thermal_min_load_pct))
         self._num_edits["gpu_temp"].setText(str(t.gpu_thermal_temp_c))
         self._num_edits["gpu_drop"].setText(str(t.gpu_clock_drop_pct))
+        self._num_edits["gpu_min_load"].setText(str(t.gpu_thermal_min_load_pct))
         self._num_edits["core_sat"].setText(str(t.cpu_single_core_pct))
         self._num_edits["ram_pct"].setText(str(t.ram_high_pct))
         self._num_edits["page_reads"].setText(str(t.page_reads_spike_per_sec))
+        self._num_edits["pr_mult"].setText(str(t.page_reads_multiplier))
+        self._num_edits["gpu_bn"].setText(str(t.gpu_bottleneck_pct))
+        self._num_edits["gpu_starv_prev"].setText(str(t.gpu_starvation_prev_avg_pct))
+        self._num_edits["gpu_starv_drop"].setText(str(t.gpu_starvation_drop_pct))
         self._num_edits["cooldown"].setText(str(t.spike_cooldown_sec))
+        self._num_edits["hw_cooldown"].setText(str(t.hw_only_alert_cooldown_sec))
+
+        rc = c.recording
+        self._ed_rec_hotkey.setText(rc.hotkey or "Off")
+        self._ed_rec_default_label.setText(rc.default_label or "")
+        self._sw_rec_popup_hotkey.setCheckedSilent(bool(rc.popup_on_hotkey_stop))
+        self._sw_rec_audio_alerts.setCheckedSilent(bool(rc.audio_alerts))
+        dur_s = max(MIN_RECORD_SECONDS, min(MAX_RECORD_SECONDS, int(rc.default_duration_sec)))
+        if dur_s >= 60 and dur_s % 60 == 0:
+            self._ed_rec_default_dur.setText(str(dur_s // 60))
+            self._seg_rec_default_unit.setValue("min", emit=False)
+        else:
+            self._ed_rec_default_dur.setText(str(dur_s))
+            self._seg_rec_default_unit.setValue("sec", emit=False)
 
     # ------------------------------------------------------------------
     # Settings & Overlay Actions
@@ -2236,8 +2523,8 @@ class PerformanceMonitorApp:
     def _refresh_overlay_bg_controls(self) -> None:
         show_bg = self.config.overlay.show_background
         pct = self._op_slider.value()
-        if not show_bg:
-            self._op_val_lbl.setText("Off")
+        if not show_bg or pct == 0:
+            self._op_val_lbl.setText("Off" if not show_bg else "0%")
             self._btn_no_bg.set_variant("primary", text="● Data Only")
         else:
             self._op_val_lbl.setText(f"{pct}%")
@@ -2257,7 +2544,17 @@ class PerformanceMonitorApp:
         if val > 0 and not self.config.overlay.show_background:
             self.config.overlay.show_background = True
         self._refresh_overlay_bg_controls()
-        self._apply_overlay_live()
+        self._apply_overlay_live(persist=False)
+        self._pending_config_save = True
+        self._save_debounce_timer.start()
+
+    def _flush_pending_config_save(self) -> None:
+        if self._pending_config_save:
+            self._pending_config_save = False
+            try:
+                self.config.save(self.config_path)
+            except Exception as exc:
+                log_exception("_flush_pending_config_save", exc)
 
     def _sync_overlay_backend(self) -> None:
         """Keep native Qt overlay and on-demand RTSS Full-Screen OSD mutually exclusive."""
@@ -2271,6 +2568,7 @@ class PerformanceMonitorApp:
             self.rtss_osd.stop()
             self.overlay.apply_config(ov, self.config.thresholds)
         self._update_rtss_status_label()
+        self._update_record_hotkey_status_label()
 
     def _update_rtss_status_label(self) -> None:
         if not hasattr(self, "_rtss_status_lbl"):
@@ -2295,11 +2593,11 @@ class PerformanceMonitorApp:
         else:
             col = t.text_muted
             prefix = "○ "
-        self._rtss_status_lbl.setText(f"{prefix}{self.rtss_osd.status_text}")
-        self._rtss_status_lbl.setStyleSheet(f"color: {col}; background: transparent;")
-        self._rtss_status_lbl.setVisible(True)
+        self._set_lbl(self._rtss_status_lbl, f"{prefix}{self.rtss_osd.status_text}", col)
+        if not self._rtss_status_lbl.isVisible():
+            self._rtss_status_lbl.setVisible(True)
 
-    def _apply_overlay_live(self) -> None:
+    def _apply_overlay_live(self, persist: bool = True) -> None:
         self.config.overlay.enabled = self._sw_ov_enabled.isChecked()
         self.config.overlay.fullscreen_rtss = self._sw_ov_rtss.isChecked()
         self.config.overlay.layout = self._seg_ov_layout.value() or "corner"
@@ -2309,9 +2607,16 @@ class PerformanceMonitorApp:
             setattr(self.config.overlay, field_key, self._ov_chips[field_key].isChecked())
         self._sync_overlay_backend()
         self._refresh_header_state()
-        self.config.save(self.config_path)
+        if persist:
+            self._pending_config_save = False
+            self._save_debounce_timer.stop()
+            self.config.save(self.config_path)
 
     def _snap_overlay(self, corner: str) -> None:
+        if self.config.overlay.fullscreen_rtss and self.config.overlay.enabled:
+            self._settings_toast.setText("Position of RTSS OSD is controlled in RTSS settings")
+            self._toast_timer.start(3000)
+            return
         if not self.config.overlay.enabled:
             self._sw_ov_enabled.setCheckedSilent(True)
             self._apply_overlay_live()
@@ -2321,10 +2626,8 @@ class PerformanceMonitorApp:
     def _on_overlay_moved(self, x: int, y: int) -> None:
         self.config.overlay.x = x
         self.config.overlay.y = y
-        try:
-            self.config.save(self.config_path)
-        except Exception:
-            pass
+        self._pending_config_save = True
+        self._save_debounce_timer.start()
 
     def _toggle_overlay_button(self) -> None:
         self._sw_ov_enabled.setCheckedSilent(not self.config.overlay.enabled)
@@ -2346,64 +2649,127 @@ class PerformanceMonitorApp:
         self.config.save(self.config_path)
 
     def _toggle_pause(self) -> None:
-        self._paused = not self._paused
+        if not self._paused:
+            self._paused = True
+            self._paused_started_mono = time.monotonic()
+        else:
+            self._paused = False
+            if self._paused_started_mono is not None:
+                paused_dur = max(0.0, time.monotonic() - self._paused_started_mono)
+                self._paused_started_mono = None
+                with self._record_lock:
+                    if self._recorder.recording:
+                        self._recorder.add_pause_duration(paused_dur)
         self._refresh_header_state()
 
     def _refresh_header_state(self) -> None:
         t = self._theme
         ov_on = self.config.overlay.enabled and (self.overlay.is_visible or self.config.overlay.fullscreen_rtss)
-        if ov_on:
-            lbl = "● Overlay (RTSS)" if self.config.overlay.fullscreen_rtss else "● Overlay"
-            self._btn_overlay.set_variant("primary", text=lbl)
-        else:
-            self._btn_overlay.set_variant("secondary", text="Overlay")
+        ov_var = "primary" if ov_on else "secondary"
+        ov_lbl = ("● Overlay (RTSS)" if self.config.overlay.fullscreen_rtss else "● Overlay") if ov_on else "Overlay"
 
-        if self._paused:
-            self._btn_pause.set_variant("ochre_soft", text="Resume")
-        else:
-            self._btn_pause.set_variant("secondary", text="Pause")
+        pause_var = "ochre_soft" if self._paused else "secondary"
+        pause_lbl = "Resume" if self._paused else "Pause"
 
-        self._btn_theme.set_variant("secondary", text="☀ Light" if t.is_dark else "☾ Dark")
+        theme_lbl = "☀ Light" if t.is_dark else "☾ Dark"
 
         with self._record_lock:
             is_rec = self._recorder.recording
             rem = self._recorder.remaining_seconds() if is_rec else 0.0
         if is_rec:
-            mins, secs = divmod(int(round(rem)), 60)
-            self._btn_record.set_variant("primary", text=f"■ {mins:02d}:{secs:02d}")
+            mins, secs = divmod(max(0, int(round(rem))), 60)
+            rec_var, rec_lbl = "primary", f"■ {mins:02d}:{secs:02d}"
         else:
-            self._btn_record.set_variant("secondary", text="● Record")
+            rec_var, rec_lbl = "secondary", "● Record"
 
         is_demo = self.config.ui.run_mode == "demo"
         dot_col = t.accent_ochre if (self._paused or is_demo) else t.accent_sage
+        footer_txt = "Demo Mode · Local" if is_demo else "Processed locally"
+
+        state = (t.name, ov_var, ov_lbl, pause_var, pause_lbl, theme_lbl, rec_var, rec_lbl, dot_col, footer_txt)
+        if state == self._header_state_cache:
+            return
+        self._header_state_cache = state
+
+        self._btn_overlay.set_variant(ov_var, text=ov_lbl)
+        self._btn_pause.set_variant(pause_var, text=pause_lbl)
+        self._btn_theme.set_variant("secondary", text=theme_lbl)
+        self._btn_record.set_variant(rec_var, text=rec_lbl)
         self._live_dot.setStyleSheet(f"color: {dot_col}; background: transparent;")
-        self._mode_footer_lbl.setText("Demo Mode · Local" if is_demo else "Processed locally")
+        self._mode_footer_lbl.setText(footer_txt)
+
+    def _parse_finite(self, key: str) -> float:
+        val = float(self._num_edits[key].text().strip())
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite value for {key}")
+        return val
 
     def _apply_and_save_settings(self) -> None:
         try:
-            fast_ms = max(100, min(2000, int(float(self._num_edits["fast_ms"].text()))))
-            slow_ms = max(500, min(10000, int(float(self._num_edits["slow_ms"].text()))))
-            buf_sec = max(10, min(60, int(float(self._num_edits["buf_sec"].text()))))
+            fast_ms = max(100, min(2000, int(self._parse_finite("fast_ms"))))
+            slow_ms = max(fast_ms, max(500, min(10000, int(self._parse_finite("slow_ms")))))
+            buf_sec = max(10, min(60, int(self._parse_finite("buf_sec"))))
 
-            th = DetectionThresholds(
-                frame_time_spike_multiplier=max(1.2, float(self._num_edits["ft_mult"].text())),
-                frame_time_abs_min_ms=max(10.0, float(self._num_edits["ft_min"].text())),
-                spike_cooldown_sec=max(0.2, float(self._num_edits["cooldown"].text())),
-                cpu_thermal_temp_c=float(self._num_edits["cpu_temp"].text()),
-                cpu_clock_drop_pct=float(self._num_edits["cpu_drop"].text()),
-                gpu_thermal_temp_c=float(self._num_edits["gpu_temp"].text()),
-                gpu_clock_drop_pct=float(self._num_edits["gpu_drop"].text()),
-                cpu_single_core_pct=float(self._num_edits["core_sat"].text()),
-                ram_high_pct=float(self._num_edits["ram_pct"].text()),
-                page_reads_spike_per_sec=float(self._num_edits["page_reads"].text()),
+            # Preserve any thresholds not explicitly replaced via dataclasses.replace
+            th = replace(
+                self.config.thresholds,
+                frame_time_spike_multiplier=max(1.2, self._parse_finite("ft_mult")),
+                frame_time_abs_min_ms=max(10.0, self._parse_finite("ft_min")),
+                spike_cooldown_sec=max(0.2, self._parse_finite("cooldown")),
+                hw_only_alert_cooldown_sec=max(0.5, self._parse_finite("hw_cooldown")),
+                cpu_thermal_temp_c=max(40.0, min(125.0, self._parse_finite("cpu_temp"))),
+                cpu_clock_drop_pct=max(1.0, min(95.0, self._parse_finite("cpu_drop"))),
+                cpu_thermal_min_load_pct=max(0.0, min(100.0, self._parse_finite("cpu_min_load"))),
+                gpu_thermal_temp_c=max(40.0, min(125.0, self._parse_finite("gpu_temp"))),
+                gpu_clock_drop_pct=max(1.0, min(95.0, self._parse_finite("gpu_drop"))),
+                gpu_thermal_min_load_pct=max(0.0, min(100.0, self._parse_finite("gpu_min_load"))),
+                cpu_single_core_pct=max(10.0, min(100.0, self._parse_finite("core_sat"))),
+                ram_high_pct=max(10.0, min(100.0, self._parse_finite("ram_pct"))),
+                page_reads_spike_per_sec=max(0.0, self._parse_finite("page_reads")),
+                page_reads_multiplier=max(1.1, self._parse_finite("pr_mult")),
+                gpu_bottleneck_pct=max(50.0, min(100.0, self._parse_finite("gpu_bn"))),
+                gpu_starvation_prev_avg_pct=max(10.0, min(100.0, self._parse_finite("gpu_starv_prev"))),
+                gpu_starvation_drop_pct=max(5.0, min(100.0, self._parse_finite("gpu_starv_drop"))),
             )
         except ValueError:
             QMessageBox.critical(
                 self.window,
                 "Invalid Setting",
-                "Please enter valid numeric values for polling and threshold fields.",
+                "Please enter valid finite numeric values for polling and threshold fields.",
             )
             return
+
+        # Validate Default Recording duration & hotkey
+        try:
+            rec_raw = float(self._ed_rec_default_dur.text().strip())
+            if not math.isfinite(rec_raw):
+                raise ValueError("Non-finite duration")
+        except ValueError:
+            QMessageBox.warning(
+                self.window,
+                "Invalid Default Duration",
+                "Please enter a valid number for Default Recording Duration.",
+            )
+            return
+
+        rec_dur_sec = int(round(rec_raw * 60.0)) if self._seg_rec_default_unit.value() == "min" else int(round(rec_raw))
+        if rec_dur_sec < MIN_RECORD_SECONDS or rec_dur_sec > MAX_RECORD_SECONDS:
+            QMessageBox.warning(
+                self.window,
+                "Duration Out of Range",
+                f"Default recording duration must be between {MIN_RECORD_SECONDS}s and 60m ({MAX_RECORD_SECONDS}s).",
+            )
+            return
+
+        try:
+            parsed_hk = parse_hotkey_string(self._ed_rec_hotkey.text().strip())
+        except ValueError as exc:
+            QMessageBox.warning(self.window, "Invalid Record Hotkey", str(exc))
+            return
+        canon_hotkey = parsed_hk[2] if parsed_hk is not None else ""
+
+        # Stop old worker FIRST so buffer/detector/collector are never swapped mid-poll
+        self._stop_collector()
 
         self.config.ui.run_mode = self._seg_run_mode.value() or "live"
         self.config.ui.show_graph = self._sw_show_graph.isChecked()
@@ -2415,6 +2781,7 @@ class PerformanceMonitorApp:
             fps_source=self._seg_fps_source.value() or "auto",
             target_process=self._ed_target_proc.text().strip() or None,
             cpu_clock_mode=self._seg_cpu_clock_mode.value() or "max",
+            ignored_apps=list(self.config.sources.ignored_apps),
         )
         self.config.polling = PollingConfig(
             fast_interval_ms=fast_ms,
@@ -2430,7 +2797,17 @@ class PerformanceMonitorApp:
         self.config.overlay.click_through = self._sw_ov_click_through.isChecked()
         for field_key, _, _ in self._ov_item_defs:
             setattr(self.config.overlay, field_key, self._ov_chips[field_key].isChecked())
+        self.config.recording = RecordingConfig(
+            hotkey=canon_hotkey,
+            default_duration_sec=rec_dur_sec,
+            default_label=self._ed_rec_default_label.text().strip(),
+            popup_on_hotkey_stop=self._sw_rec_popup_hotkey.isChecked(),
+            audio_alerts=self._sw_rec_audio_alerts.isChecked(),
+        )
+        self._ed_rec_hotkey.setText(canon_hotkey or "Off")
 
+        self._pending_config_save = False
+        self._save_debounce_timer.stop()
         self.config.save(self.config_path)
 
         self._buffer = TelemetryRingBuffer(
@@ -2443,6 +2820,7 @@ class PerformanceMonitorApp:
         )
         self._start_collector()
         self._sync_overlay_backend()
+        self._apply_record_hotkey()
         self._refresh_header_state()
 
         self._settings_toast.setText("✓ Saved & applied")
@@ -2463,52 +2841,91 @@ class PerformanceMonitorApp:
     # Collector Thread Lifecycle
     # ------------------------------------------------------------------
 
+    def _drain_queue_items(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
     def _start_collector(self) -> None:
         self._stop_collector()
+        self._drain_queue_items()
         self._buffer.clear()
         self._detector.reset()
         self._history.clear()
         self._spike_timestamps.clear()
 
         demo_mode = self.config.ui.run_mode == "demo"
+        self._logger.write_disk = not demo_mode
         self._collector = TelemetryCollectorManager(self.config, demo_mode=demo_mode)
         self._update_status_footer()
 
-        self._stop_event.clear()
-        self._worker = threading.Thread(target=self._poll_loop, name="TelemetryWorker", daemon=True)
-        self._worker.start()
+        self._stop_event = threading.Event()
+        stop_ev = self._stop_event
+        collector = self._collector
+        buf = self._buffer
+        det = self._detector
+        poll_interval_fn = lambda: max(0.1, self.config.polling.fast_interval_ms / 1000.0)
+
+        self._worker = _TelemetryWorker(
+            lambda emit_fn: self._poll_loop(stop_ev, collector, buf, det, poll_interval_fn, emit_fn),
+            parent=self.window,
+        )
+        self._worker.sampleReady.connect(self._on_sample_ready, Qt.ConnectionType.QueuedConnection)
+        self._worker.start(QThread.Priority.LowPriority)
 
     def _stop_collector(self) -> None:
         self._stop_event.set()
-        if self._worker and self._worker.is_alive():
-            self._worker.join(timeout=1.0)
+        worker = self._worker
+        collector = self._collector
         self._worker = None
-        if self._collector is not None:
-            self._collector.close()
-            self._collector = None
+        self._collector = None
 
-    def _poll_loop(self) -> None:
-        while not self._stop_event.is_set():
-            interval = max(0.1, self.config.polling.fast_interval_ms / 1000.0)
+        if worker is not None and worker.isRunning():
+            finished = worker.wait(3000)
+            if not finished:
+                # Never close ctypes handles while a blocked worker is still using them
+                self._orphan_workers.append((worker, collector))
+                if collector is not None:
+                    worker.finished.connect(collector.close)
+                return
+        if collector is not None:
+            collector.close()
+        # Prune any previously finished orphan workers
+        self._orphan_workers = [(w, c) for w, c in self._orphan_workers if w.isRunning()]
+
+    def _poll_loop(
+        self,
+        stop_ev: threading.Event,
+        collector: TelemetryCollectorManager,
+        buf: TelemetryRingBuffer,
+        det: LagSpikeDetector,
+        interval_fn: Callable[[], float],
+        emit_fn: Callable[[], None],
+    ) -> None:
+        while not stop_ev.is_set():
+            interval = interval_fn()
             if self._paused:
-                self._stop_event.wait(0.15)
+                stop_ev.wait(0.15)
                 continue
 
             t0 = time.monotonic()
-            collector = self._collector
-            if collector is None:
-                break
             try:
                 sample = collector.poll()
-                self._buffer.append(sample)
-                event = self._detector.analyze(self._buffer, sample)
+                buf.append(sample)
+                event = det.analyze(buf, sample)
                 if event is not None:
                     self._logger.log(event)
                 with self._record_lock:
                     if self._recorder.recording:
                         finished = self._recorder.record(sample, event)
                         if finished:
-                            self._completed_summary = self._recorder.stop()
+                            done_summary = self._recorder.stop()
+                            if self._stress_owns_recording:
+                                self._stress_completed_summary = done_summary
+                            else:
+                                self._completed_summary = done_summary
                 try:
                     self._queue.put_nowait((sample, event))
                 except queue.Full:
@@ -2517,15 +2934,30 @@ class PerformanceMonitorApp:
                     except queue.Empty:
                         pass
                     self._queue.put_nowait((sample, event))
-            except Exception:
-                pass
+                emit_fn()
+            except Exception as exc:
+                log_exception("_poll_loop", exc)
 
             elapsed = time.monotonic() - t0
-            self._stop_event.wait(max(0.02, interval - elapsed))
+            stop_ev.wait(max(0.02, interval - elapsed))
 
     # ------------------------------------------------------------------
     # Live UI Rendering Loop
     # ------------------------------------------------------------------
+
+    def _on_sample_ready(self) -> None:
+        if self._drain_timer.isActive():
+            self._drain_queue()
+
+    def _on_ui_heartbeat(self) -> None:
+        """Low-frequency 1 Hz UI housekeeping for countdown ticks & hotkey status."""
+        with self._record_lock:
+            is_rec = self._recorder.recording
+        if is_rec:
+            self._refresh_header_state()
+        if not self.window.isMinimized() and self._active_page == "settings":
+            self._update_record_hotkey_status_label()
+            self._update_rtss_status_label()
 
     def _drain_queue(self) -> None:
         latest_sample: Optional[TelemetrySample] = None
@@ -2544,13 +2976,13 @@ class PerformanceMonitorApp:
 
         if latest_sample is not None:
             self._last_sample = latest_sample
-            self._render_kpis(latest_sample)
             if self.config.overlay.enabled and self.config.overlay.fullscreen_rtss:
                 self.rtss_osd.update_sample(latest_sample)
             else:
                 self.overlay.update_sample(latest_sample)
             if not self.window.isMinimized():
                 if self._active_page == "overview":
+                    self._render_kpis(latest_sample)
                     if self.config.ui.show_graph:
                         self._render_graph()
                     self._update_status_footer()
@@ -2558,6 +2990,7 @@ class PerformanceMonitorApp:
                     self._render_full_view(latest_sample)
                 elif self._active_page == "settings":
                     self._update_rtss_status_label()
+                    self._update_record_hotkey_status_label()
 
         for ev in new_events:
             self._handle_spike_event(ev)
@@ -2577,21 +3010,19 @@ class PerformanceMonitorApp:
             self._finalize_recording_summary(completed)
 
     def _set_lbl(self, widget: QLabel, text: str, fg: Optional[str] = None) -> None:
-        key = id(widget)
-        prev = self._label_cache.get(key)
+        prev = self._label_cache.get(widget)
         new_fg = fg if fg is not None else (prev[1] if prev else "")
         if prev == (text, new_fg):
             return
-        self._label_cache[key] = (text, new_fg)
+        self._label_cache[widget] = (text, new_fg)
         widget.setText(text)
         if fg is not None:
             widget.setStyleSheet(f"color: {fg}; background: transparent;")
 
     def _set_pill(self, widget: QLabel, text: str, bg: str, fg: str) -> None:
-        key = id(widget)
-        if self._pill_cache.get(key) == (text, bg, fg):
+        if self._pill_cache.get(widget) == (text, bg, fg):
             return
-        self._pill_cache[key] = (text, bg, fg)
+        self._pill_cache[widget] = (text, bg, fg)
         widget.setText(text)
         widget.setStyleSheet(
             f"background-color: {bg}; color: {fg}; border-radius: 9px; padding: 2px 8px;"
@@ -2678,9 +3109,10 @@ class PerformanceMonitorApp:
         self._set_lbl(cpu_k.sub2_val, clk_s, t.text_primary if s.cpu_clock_mhz else t.text_muted)
 
         # Show both Highest Core & All-Core Avg in caption when per-core clocks are available
+        valid_core_clks = [v for v in s.cpu_per_core_clock_mhz if v is not None]
         avg_core_mhz = (
-            round(sum(s.cpu_per_core_clock_mhz) / len(s.cpu_per_core_clock_mhz), 1)
-            if s.cpu_per_core_clock_mhz
+            round(sum(valid_core_clks) / len(valid_core_clks), 1)
+            if valid_core_clks
             else None
         )
         if avg_core_mhz is not None and s.cpu_max_clock_mhz is not None:
@@ -2767,7 +3199,7 @@ class PerformanceMonitorApp:
             else (t.accent_ochre if event.severity == Severity.WARNING else t.accent_terracotta)
         )
         ft_html = (
-            f' <span style="color:{t.text_primary}; font-family:Consolas,monospace;">{event.frame_time_ms:.1f} ms</span>'
+            f' <span style="color:{t.text_primary}; font-family:{self._font_mono_name},monospace;">{event.frame_time_ms:.1f} ms</span>'
             if event.frame_time_ms is not None
             else ""
         )
@@ -2776,7 +3208,7 @@ class PerformanceMonitorApp:
         cause_html = html.escape(event.cause.value)
         return (
             f'<div style="margin-bottom:6px; line-height:1.45;">'
-            f'<span style="color:{t.text_muted}; font-family:Consolas,monospace;">{ts}</span>'
+            f'<span style="color:{t.text_muted}; font-family:{self._font_mono_name},monospace;">{ts}</span>'
             f'&nbsp;&nbsp;<span style="color:{sev_col}; font-weight:600;">● {cause_html}</span>'
             f"{ft_html}"
             f'<span style="color:{t.text_secondary};">&nbsp;&nbsp;—&nbsp;&nbsp;{summary_html}{proc_txt}</span>'
@@ -2792,13 +3224,20 @@ class PerformanceMonitorApp:
     def _handle_spike_event(self, event: SpikeEvent) -> None:
         self._spike_count += 1
         self._last_spike_severity = event.severity
+        was_full = len(self._recent_events) >= (self._recent_events.maxlen or 60)
         self._recent_events.appendleft(event)
 
         if self._spike_count == 1:
             self._spikes_stack.setCurrentIndex(1)
 
         self._update_spike_badge_style()
-        self._rebuild_spike_log_html()
+        if was_full or self._spike_count == 1:
+            self._rebuild_spike_log_html()
+        else:
+            # Incremental prepend avoids re-parsing all 60 rows on every spike
+            cursor = self._log_text.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.Start)
+            cursor.insertHtml(self._format_spike_row_html(event))
         self._log_text.moveCursor(QTextCursor.MoveOperation.Start)
 
     def _update_status_footer(self) -> None:
@@ -2833,13 +3272,14 @@ class PerformanceMonitorApp:
         self._spike_count = 0
         self._last_spike_severity = None
         self._recent_events.clear()
-        self._logger.events.clear()
+        self._logger.clear()
         self._update_spike_badge_style()
         self._log_text.clear()
         self._spikes_stack.setCurrentIndex(0)
 
     def _export_csv(self) -> None:
-        if not self._logger.events:
+        events_snap = self._logger.events_snapshot()
+        if not events_snap:
             QMessageBox.information(self.window, "PerfMon", "No spike events recorded yet in this session.")
             return
         default_name = f"perfmon_spikes_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
@@ -2850,8 +3290,8 @@ class PerformanceMonitorApp:
             "CSV files (*.csv);;All files (*.*)",
         )
         if chosen:
-            SpikeLogger.export_csv(self._logger.events, Path(chosen))
-            QMessageBox.information(self.window, "PerfMon", f"Exported {len(self._logger.events)} events to:\n{chosen}")
+            SpikeLogger.export_csv(events_snap, Path(chosen))
+            QMessageBox.information(self.window, "PerfMon", f"Exported {len(events_snap)} events to:\n{chosen}")
 
     def _open_logs_folder(self) -> None:
         log_dir = Path(self.config.log_dir).resolve()
@@ -2864,6 +3304,51 @@ class PerformanceMonitorApp:
     # ------------------------------------------------------------------
     # Benchmark Recording & Export
     # ------------------------------------------------------------------
+
+    def _apply_record_hotkey(self) -> None:
+        self._hotkey_mgr.register(self.config.recording.hotkey)
+        self._update_record_hotkey_status_label()
+        hk = self.config.recording.hotkey.strip()
+        dur = self.config.recording.default_duration_sec
+        dur_txt = f"{dur // 60}m" if (dur >= 60 and dur % 60 == 0) else f"{dur}s"
+        if hk:
+            self._btn_record.setToolTip(f"Record benchmark (Global hotkey: {hk} — {dur_txt} default)")
+        else:
+            self._btn_record.setToolTip("Record benchmark session")
+
+    def _update_record_hotkey_status_label(self) -> None:
+        if not hasattr(self, "_rec_hotkey_status_lbl"):
+            return
+        t = self._theme
+        if self._hotkey_mgr.active:
+            col, prefix = t.accent_sage, "● "
+        elif self._hotkey_mgr.status_is_warn:
+            col, prefix = t.accent_ochre, "▲ "
+        else:
+            col, prefix = t.text_muted, "○ "
+        self._set_lbl(self._rec_hotkey_status_lbl, f"{prefix}{self._hotkey_mgr.status_text}", col)
+
+    def _on_record_hotkey_triggered(self) -> None:
+        if self._stress_owns_recording:
+            return
+        with self._record_lock:
+            is_rec = self._recorder.recording
+        if is_rec:
+            self._hotkey_recording_active = False
+            if self.config.recording.audio_alerts:
+                play_recording_audio_cue(started=False)
+            summary = self.stop_recording()
+            if summary is not None:
+                self._finalize_recording_summary(
+                    summary,
+                    show_dialog=bool(self.config.recording.popup_on_hotkey_stop),
+                )
+        else:
+            rc = self.config.recording
+            self._hotkey_recording_active = True
+            if rc.audio_alerts:
+                play_recording_audio_cue(started=True)
+            self.start_recording(duration_seconds=rc.default_duration_sec, label=rc.default_label)
 
     def _on_record_button_clicked(self) -> None:
         with self._record_lock:
@@ -2912,15 +3397,36 @@ class PerformanceMonitorApp:
         rec_dir = self._recordings_dir()
         rec_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.fromtimestamp(summary.started_at).strftime("%Y%m%d_%H%M%S")
-        slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (summary.label or "run")).strip("_") or "run"
+        raw_slug = "".join(ch if ch.isascii() and (ch.isalnum() or ch in ("-", "_")) else "_" for ch in (summary.label or "run"))
+        slug = re.sub(r"_+", "_", raw_slug).strip("_")[:64] or "run"
         out_path = rec_dir / f"benchmark_{slug}_{stamp}.csv"
+        suffix = 2
+        while out_path.exists():
+            out_path = rec_dir / f"benchmark_{slug}_{stamp}_{suffix}.csv"
+            suffix += 1
         return summary.export_csv(out_path)
 
-    def _finalize_recording_summary(self, summary: RecordingSummary) -> None:
+    def _finalize_recording_summary(self, summary: RecordingSummary, show_dialog: bool = True) -> None:
+        was_hotkey = self._hotkey_recording_active
+        if was_hotkey:
+            self._hotkey_recording_active = False
+            if self.config.recording.audio_alerts:
+                play_recording_audio_cue(started=False)
+            if not self.config.recording.popup_on_hotkey_stop:
+                show_dialog = False
         self._last_record_summary = summary
         self._refresh_header_state()
         saved_path = self._auto_save_recording_csv(summary)
-        self._show_recording_summary_dialog(summary, saved_path)
+        if show_dialog:
+            self._show_recording_summary_dialog(summary, saved_path)
+        else:
+            self._settings_toast.setText(f"✓ Saved recording: {saved_path.name}")
+            self._toast_timer.start(4000)
+            if self._tray_icon is not None:
+                try:
+                    self._tray_icon.showMessage("PerfMon Recording Saved", saved_path.name, QSystemTrayIcon.MessageIcon.Information, 3000)
+                except Exception:
+                    pass
 
     def _build_record_setup_dialog(self) -> QDialog:
         t = self._theme
@@ -2951,7 +3457,8 @@ class PerformanceMonitorApp:
         lbl_hdr.setStyleSheet(f"color: {t.text_secondary}; background: transparent;")
         lay.addWidget(lbl_hdr)
 
-        ed_label = QLineEdit(dlg)
+        rc = self.config.recording
+        ed_label = QLineEdit(rc.default_label or "", dlg)
         ed_label.setFont(self._f_sm)
         ed_label.setPlaceholderText("e.g. High Preset + DLSS Quality")
         lay.addWidget(ed_label)
@@ -2962,14 +3469,16 @@ class PerformanceMonitorApp:
         dur_hdr.setStyleSheet(f"color: {t.text_secondary}; background: transparent;")
         lay.addWidget(dur_hdr)
 
-        ed_dur = QLineEdit("60", dlg)
+        def_dur = max(MIN_RECORD_SECONDS, min(MAX_RECORD_SECONDS, int(rc.default_duration_sec)))
+        use_min = def_dur >= 60 and def_dur % 60 == 0
+        ed_dur = QLineEdit(str(def_dur // 60) if use_min else str(def_dur), dlg)
         ed_dur.setFont(self._f_mono_sm)
         ed_dur.setAlignment(Qt.AlignmentFlag.AlignRight)
         ed_dur.setFixedWidth(80)
 
         unit_seg = SegmentedControl(
             options=[("sec", "Seconds"), ("min", "Minutes")],
-            initial="sec",
+            initial="min" if use_min else "sec",
             theme=t,
             font=self._f_xs_bold,
             accent_active=True,
@@ -2995,6 +3504,16 @@ class PerformanceMonitorApp:
         custom_row.addStretch(1)
         lay.addLayout(custom_row)
 
+        if rc.hotkey.strip():
+            hk_hint = QLabel(
+                f"Tip: Press {rc.hotkey.strip()} anytime (even in-game) to start/stop your default run",
+                dlg,
+            )
+            hk_hint.setFont(self._f_xs)
+            hk_hint.setWordWrap(True)
+            hk_hint.setStyleSheet(f"color: {t.text_muted}; background: transparent;")
+            lay.addWidget(hk_hint)
+
         # Start / Cancel buttons
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -3005,6 +3524,8 @@ class PerformanceMonitorApp:
         def _on_start() -> None:
             try:
                 raw_val = float(ed_dur.text().strip())
+                if not math.isfinite(raw_val):
+                    raise ValueError("Non-finite duration")
             except ValueError:
                 QMessageBox.warning(dlg, "Invalid Duration", "Please enter a valid number for duration.")
                 return
@@ -3028,6 +3549,7 @@ class PerformanceMonitorApp:
     def _show_recording_summary_dialog(self, summary: RecordingSummary, auto_saved_path: Path) -> None:
         t = self._theme
         dlg = QDialog(self.window)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.setWindowTitle("Benchmark Recording Summary")
         dlg.setModal(False)
         dlg.resize(540, 520)
@@ -3108,6 +3630,7 @@ class PerformanceMonitorApp:
     ) -> QDialog:
         t = self._theme
         dlg = QDialog(self.window)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.setWindowTitle("Compare Benchmark Recordings")
         dlg.setModal(False)
         dlg.resize(720, 620)
@@ -3282,10 +3805,10 @@ class PerformanceMonitorApp:
                 tr_parts.append(
                     f'<tr style="border-bottom:1px solid {t.border_warm};">'
                     f'<td style="padding:6px 8px; color:{t.text_primary};">{html.escape(r.metric)}</td>'
-                    f'<td align="right" style="padding:6px 8px; color:{t.text_secondary}; font-family:Consolas,monospace;">{html.escape(r.val_a)}</td>'
-                    f'<td align="right" style="padding:6px 8px; color:{t.text_primary}; font-family:Consolas,monospace;">{html.escape(r.val_b)}</td>'
-                    f'<td align="right" style="padding:6px 8px; color:{col}; font-weight:600; font-family:Consolas,monospace;">{badge}{html.escape(r.delta_str)}</td>'
-                    f'<td align="right" style="padding:6px 8px; color:{col}; font-weight:600; font-family:Consolas,monospace;">{html.escape(r.pct_str)}</td>'
+                    f'<td align="right" style="padding:6px 8px; color:{t.text_secondary}; font-family:{self._font_mono_name},monospace;">{html.escape(r.val_a)}</td>'
+                    f'<td align="right" style="padding:6px 8px; color:{t.text_primary}; font-family:{self._font_mono_name},monospace;">{html.escape(r.val_b)}</td>'
+                    f'<td align="right" style="padding:6px 8px; color:{col}; font-weight:600; font-family:{self._font_mono_name},monospace;">{badge}{html.escape(r.delta_str)}</td>'
+                    f'<td align="right" style="padding:6px 8px; color:{col}; font-weight:600; font-family:{self._font_mono_name},monospace;">{html.escape(r.pct_str)}</td>'
                     f"</tr>"
                 )
 
@@ -3307,21 +3830,27 @@ class PerformanceMonitorApp:
                 cb_a.addItem(p.name, str(p.resolve()))
                 cb_b.addItem(p.name, str(p.resolve()))
 
-            if pick_a is not None and pick_a.exists():
-                _add_or_select_path(cb_a, pick_a)
-            elif len(files) >= 2:
-                cb_a.setCurrentIndex(1)  # older run as Baseline A
-            elif len(files) == 1:
-                cb_a.setCurrentIndex(0)
-
-            if pick_b is not None and pick_b.exists():
-                _add_or_select_path(cb_b, pick_b)
-            elif len(files) >= 1:
-                # If A was explicitly pinned to files[0], select files[1] for B when available
-                if pick_a is not None and len(files) >= 2 and str(pick_a.resolve()) == str(files[0].resolve()):
-                    cb_b.setCurrentIndex(1)
+            if pick_a is not None and pick_b is not None:
+                if pick_a.exists():
+                    _add_or_select_path(cb_a, pick_a)
+                if pick_b.exists():
+                    _add_or_select_path(cb_b, pick_b)
+            elif pick_a is not None and pick_a.exists():
+                if len(files) >= 2 and str(pick_a.resolve()) == str(files[0].resolve()):
+                    # Put newly completed run as Target (B) against previous run as Baseline (A)
+                    cb_a.setCurrentIndex(1)
+                    _add_or_select_path(cb_b, pick_a)
                 else:
-                    cb_b.setCurrentIndex(0)  # newest run as Target B
+                    _add_or_select_path(cb_a, pick_a)
+                    if files:
+                        cb_b.setCurrentIndex(0)
+            else:
+                if len(files) >= 2:
+                    cb_a.setCurrentIndex(1)
+                    cb_b.setCurrentIndex(0)
+                elif len(files) == 1:
+                    cb_a.setCurrentIndex(0)
+                    cb_b.setCurrentIndex(0)
 
             cb_a.blockSignals(False)
             cb_b.blockSignals(False)
@@ -3385,13 +3914,20 @@ class PerformanceMonitorApp:
 
     def _cleanup_on_close(self) -> None:
         self._drain_timer.stop()
+        self._save_debounce_timer.stop()
         if self._active_stress_runner is not None:
             try:
-                self._active_stress_runner.stop_early()
+                self._active_stress_runner.stop_early(suppress_dialog=True)
                 self._active_stress_runner.close()
+                self._active_stress_runner.deleteLater()
             except Exception:
                 pass
             self._active_stress_runner = None
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
         try:
             self.config.ui.window_width = max(700, self.window.width())
             self.config.ui.window_height = max(520, self.window.height())
@@ -3402,7 +3938,9 @@ class PerformanceMonitorApp:
             pass
         self.overlay.hide()
         self.rtss_osd.stop()
+        self._hotkey_mgr.unregister()
         try:
+            self._pending_config_save = False
             self.config.save(self.config_path)
         except Exception:
             pass

@@ -2,10 +2,31 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 import psutil
+
+
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def set_process_below_normal_priority() -> bool:
+    """Lower the PerfMon process priority to BELOW_NORMAL so telemetry never preempts games."""
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            if k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
+                return True
+        except Exception:
+            pass
+    try:
+        psutil.Process().nice(BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
+        return True
+    except Exception:
+        return False
 
 
 @dataclass
@@ -32,7 +53,7 @@ class SystemCollector:
         psutil.cpu_percent(interval=None, percpu=True)
         self._last_slow = self.collect_slow()
 
-    def collect_fast(self) -> SystemFastMetrics:
+    def collect_fast(self, collect_freq: bool = True) -> SystemFastMetrics:
         per_core = psutil.cpu_percent(interval=None, percpu=True)
         if per_core:
             overall = sum(per_core) / len(per_core)
@@ -44,12 +65,13 @@ class SystemCollector:
             max_val = overall
 
         clock_mhz: Optional[float] = None
-        try:
-            freq = psutil.cpu_freq()
-            if freq and freq.current > 0:
-                clock_mhz = float(freq.current)
-        except Exception:
-            clock_mhz = None
+        if collect_freq:
+            try:
+                freq = psutil.cpu_freq()
+                if freq and freq.current > 0:
+                    clock_mhz = float(freq.current)
+            except Exception:
+                clock_mhz = None
 
         return SystemFastMetrics(
             cpu_load_pct=round(overall, 1),

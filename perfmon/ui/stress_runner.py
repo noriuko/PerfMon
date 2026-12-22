@@ -39,13 +39,8 @@ from ..core.stress import (
 )
 from ..models import TelemetrySample
 from .dpi import apply_modern_window_chrome
-from .tokens import CozyTheme, LIGHT_THEME, make_qfont, pick_font
+from .tokens import CozyTheme, LIGHT_THEME, make_qfont, resolve_ui_fonts
 from .widgets import CozyCard, CozyPillButton
-
-
-# Fixed internal FBO resolution so resizing the runner window never skews GPU scores
-GPU_FBO_WIDTH = 1280
-GPU_FBO_HEIGHT = 720
 
 _QUAD_VERTS = array.array(
     "f",
@@ -163,6 +158,22 @@ void main() {
 """
 
 
+_VERT_CORE_SRC = _VERT_SRC.replace("#version 120", "#version 150").replace("attribute ", "in ").replace("varying ", "out ")
+_FRAG_STRESS_CORE_SRC = (
+    _FRAG_STRESS_SRC.replace("#version 120", "#version 150")
+    .replace("varying ", "in ")
+    .replace("void main() {", "out vec4 fragColor;\nvoid main() {")
+    .replace("gl_FragColor =", "fragColor =")
+)
+_FRAG_BLIT_CORE_SRC = (
+    _FRAG_BLIT_SRC.replace("#version 120", "#version 150")
+    .replace("varying ", "in ")
+    .replace("texture2D(", "texture(")
+    .replace("void main() {", "out vec4 fragColor;\nvoid main() {")
+    .replace("gl_FragColor =", "fragColor =")
+)
+
+
 class GPUStressGLWidget(QOpenGLWidget):
     """Fixed-resolution (720p / 1080p / 1440p) OpenGL fragment-shader GPU stress widget."""
 
@@ -178,6 +189,9 @@ class GPUStressGLWidget(QOpenGLWidget):
         self.gl_error: Optional[str] = None
         self._running: bool = False
         self._started_mono: float = time.monotonic()
+        self._first_frame_mono: Optional[float] = None
+        self._active_render_sec: float = 0.0
+        self._last_frame_mono: Optional[float] = None
 
         self._fbo: Optional[QOpenGLFramebufferObject] = None
         self._vbo: Optional[QOpenGLBuffer] = None
@@ -197,8 +211,19 @@ class GPUStressGLWidget(QOpenGLWidget):
     def start_workload(self) -> None:
         self.frame_count = 0
         self._started_mono = time.monotonic()
+        self._first_frame_mono = None
+        self._active_render_sec = 0.0
+        self._last_frame_mono = None
         self._running = True
         self._loop_timer.start()
+
+    def active_elapsed_sec(self, fallback_elapsed: float) -> float:
+        """Elapsed rendering time excluding lazy shader compilation and minimized idle gaps."""
+        if self._active_render_sec > 0.05:
+            return self._active_render_sec
+        if self._first_frame_mono is not None:
+            return max(0.05, time.monotonic() - self._first_frame_mono)
+        return max(0.05, fallback_elapsed)
 
     def stop_workload(self) -> None:
         self._running = False
@@ -207,6 +232,9 @@ class GPUStressGLWidget(QOpenGLWidget):
     def _tick_frame(self) -> None:
         if self._running and self.isVisible():
             self.update()
+        else:
+            # Don't count minimized pause time against GPU FPS
+            self._last_frame_mono = None
 
     def initializeGL(self) -> None:
         try:
@@ -219,22 +247,31 @@ class GPUStressGLWidget(QOpenGLWidget):
             self._gl = gl
 
             stress = QOpenGLShaderProgram(self)
-            if not stress.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERT_SRC):
-                self.gl_error = f"Vertex shader error: {stress.log()}"
-                return
-            if not stress.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _FRAG_STRESS_SRC):
-                self.gl_error = f"Stress fragment shader error: {stress.log()}"
-                return
-            if not stress.link():
-                self.gl_error = f"Stress shader link error: {stress.log()}"
-                return
+            vert_src, frag_src, blit_src = _VERT_SRC, _FRAG_STRESS_SRC, _FRAG_BLIT_SRC
+            if not (
+                stress.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, vert_src)
+                and stress.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, frag_src)
+                and stress.link()
+            ):
+                # Fallback to GLSL 1.50 core profile on strict drivers
+                stress = QOpenGLShaderProgram(self)
+                vert_src, frag_src, blit_src = _VERT_CORE_SRC, _FRAG_STRESS_CORE_SRC, _FRAG_BLIT_CORE_SRC
+                if not stress.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, vert_src):
+                    self.gl_error = f"Vertex shader error: {stress.log()}"
+                    return
+                if not stress.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, frag_src):
+                    self.gl_error = f"Stress fragment shader error: {stress.log()}"
+                    return
+                if not stress.link():
+                    self.gl_error = f"Stress shader link error: {stress.log()}"
+                    return
             self._stress_prog = stress
 
             blit = QOpenGLShaderProgram(self)
-            if not blit.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERT_SRC):
+            if not blit.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, vert_src):
                 self.gl_error = f"Blit vertex error: {blit.log()}"
                 return
-            if not blit.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _FRAG_BLIT_SRC):
+            if not blit.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, blit_src):
                 self.gl_error = f"Blit fragment error: {blit.log()}"
                 return
             if not blit.link():
@@ -323,13 +360,32 @@ class GPUStressGLWidget(QOpenGLWidget):
             gl.glBindTexture(0x0DE1, 0)
             self._blit_prog.release()
 
-            # Ensure GPU completes frame work before counting it
-            gl.glFinish()
+            # Flush every frame for pipeline overlap; sync periodically so GPU frame count stays honest
             if self._running:
+                if self.frame_count == 0 or (self.frame_count % 8) == 0:
+                    gl.glFinish()
+                else:
+                    gl.glFlush()
+                now_f = time.monotonic()
+                if self._first_frame_mono is None:
+                    self._first_frame_mono = now_f
+                if self._last_frame_mono is not None:
+                    self._active_render_sec += max(0.0, now_f - self._last_frame_mono)
+                self._last_frame_mono = now_f
                 self.frame_count += 1
         except Exception as exc:
             self.gl_error = str(exc)
             self.gl_ready = False
+
+    def flush_and_sync(self) -> None:
+        """Drain queued GPU frames before capturing final stress-test frame count."""
+        if self._gl is not None and self.gl_ready:
+            try:
+                self.makeCurrent()
+                self._gl.glFinish()
+                self.doneCurrent()
+            except Exception:
+                pass
 
     def cleanup_gl(self) -> None:
         self.stop_workload()
@@ -372,11 +428,11 @@ class StressRunnerWindow(QDialog):
         self._started_mono: float = 0.0
         self._running: bool = False
         self._finalized: bool = False
+        self._aborted_reason: Optional[str] = None
+        self._thermal_hot_streak: int = 0
         self.result: Optional[StressResult] = None
 
-        f_disp = pick_font(["Fraunces", "Plus Jakarta Sans", "Georgia"], fallback="Georgia")
-        f_sans = pick_font(["Inter", "DM Sans", "Segoe UI Variable Text", "Segoe UI"], fallback="Segoe UI")
-        f_mono = pick_font(["Cascadia Mono", "Consolas"], fallback="Consolas")
+        f_disp, f_sans, f_mono = resolve_ui_fonts()
 
         self._f_title = make_qfont(f_disp, 15, bold=True)
         self._f_sm = make_qfont(f_sans, 12)
@@ -564,8 +620,8 @@ class StressRunnerWindow(QDialog):
             self._gl_widget.start_workload()
         self._ui_timer.start()
 
-    def stop_early(self) -> None:
-        self._finish_test(completed=False)
+    def stop_early(self, suppress_dialog: bool = False) -> None:
+        self._finish_test(completed=False, suppress_dialog=suppress_dialog)
 
     def _on_ui_tick(self) -> None:
         if not self._running:
@@ -588,8 +644,9 @@ class StressRunnerWindow(QDialog):
                 self._s_gpu_score.setText("GL Error")
                 self._gl_status_lbl.setText(f"OpenGL unavailable: {self._gl_widget.gl_error}")
             else:
+                gpu_el = self._gl_widget.active_elapsed_sec(max(0.1, elapsed))
                 g_sc, g_fps = compute_gpu_score(
-                    self._gl_widget.frame_count, max(0.1, elapsed), True, self.cfg.gpu_resolution
+                    self._gl_widget.frame_count, gpu_el, True, self.cfg.gpu_resolution
                 )
                 self._v_gpu_score.setText(f"{g_sc:,}")
                 self._s_gpu_score.setText(f"{g_fps:.1f} fps" if g_fps is not None else "Starting…")
@@ -615,28 +672,61 @@ class StressRunnerWindow(QDialog):
             self._v_gpu_hw.setText(f"{gt} · {gp}")
             self._s_gpu_hw.setText(f"{gl_s} · {gc}")
 
+            # Safety thermal cutoff (3 consecutive ticks ~0.75s to ignore transient spikes)
+            cpu_hot = (
+                self.cfg.max_cpu_temp_c is not None
+                and sample.cpu_temp_c is not None
+                and sample.cpu_temp_c >= self.cfg.max_cpu_temp_c
+            )
+            gpu_hot = (
+                self.cfg.max_gpu_temp_c is not None
+                and sample.gpu_temp_c is not None
+                and sample.gpu_temp_c >= self.cfg.max_gpu_temp_c
+            )
+            if cpu_hot or gpu_hot:
+                self._thermal_hot_streak += 1
+                if self._thermal_hot_streak >= 3:
+                    reason = (
+                        f"Thermal safety stop: CPU {sample.cpu_temp_c:.1f}°C (limit {self.cfg.max_cpu_temp_c:.0f}°C)"
+                        if cpu_hot
+                        else f"Thermal safety stop: GPU {sample.gpu_temp_c:.1f}°C (limit {self.cfg.max_gpu_temp_c:.0f}°C)"
+                    )
+                    self._aborted_reason = reason
+                    self._finish_test(completed=False)
+                    return
+            else:
+                self._thermal_hot_streak = 0
+
         if elapsed >= self.cfg.duration_sec:
             self._finish_test(completed=True)
 
-    def _finish_test(self, completed: bool) -> None:
+    def _finish_test(self, completed: bool, suppress_dialog: bool = False) -> None:
         if self._finalized:
             return
         self._finalized = True
         self._running = False
         self._ui_timer.stop()
 
-        elapsed = max(0.05, time.monotonic() - self._started_mono) if self._started_mono > 0 else 0.05
         self._cpu_engine.stop()
+        elapsed = max(0.05, self._cpu_engine.elapsed_sec())
         gpu_frames = 0
+        gpu_error: Optional[str] = None
         if self._gl_widget is not None:
+            self._gl_widget.stop_workload()
+            self._gl_widget.flush_and_sync()
             gpu_frames = self._gl_widget.frame_count
+            gpu_error = self._gl_widget.gl_error
+            gpu_elapsed = self._gl_widget.active_elapsed_sec(elapsed)
             self._gl_widget.cleanup_gl()
+        else:
+            gpu_elapsed = elapsed
 
         summary: Optional[RecordingSummary] = None
         saved_csv: Optional[Path] = None
         if self._on_stop_recording is not None:
             summary, saved_csv = self._on_stop_recording()
 
+        # Use GPU active elapsed time for GPU score while CPU uses exact CPU engine elapsed
         res = build_stress_result(
             cfg=self.cfg,
             cpu_engine=self._cpu_engine,
@@ -645,10 +735,17 @@ class StressRunnerWindow(QDialog):
             completed=completed,
             summary=summary,
             recording_csv=saved_csv,
+            gpu_error=gpu_error,
+            aborted_reason=self._aborted_reason,
         )
+        if self.cfg.enable_gpu and not gpu_error and gpu_frames > 0 and gpu_elapsed > 0:
+            g_score, g_fps = compute_gpu_score(gpu_frames, gpu_elapsed, True, self.cfg.gpu_resolution)
+            res.gpu_score = g_score
+            res.gpu_avg_fps = g_fps
+            res.total_score = res.cpu_score + res.gpu_score
         self.result = res
 
-        if self._on_finished is not None:
+        if self._on_finished is not None and not suppress_dialog:
             self._on_finished(res, summary, saved_csv)
 
         self.accept()

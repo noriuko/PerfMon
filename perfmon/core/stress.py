@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .io_utils import atomic_write_text, log_exception
 from .recorder import RecordingSummary
 
 
@@ -61,6 +62,8 @@ class StressTestConfig:
     single_core: bool = False
     enable_gpu: bool = True
     gpu_resolution: str = "1080p"  # "720p" | "1080p" | "1440p"
+    max_cpu_temp_c: Optional[float] = 98.0  # Safety auto-stop threshold (None to disable)
+    max_gpu_temp_c: Optional[float] = 92.0  # Safety auto-stop threshold (None to disable)
 
     @property
     def mode_key(self) -> str:
@@ -130,6 +133,9 @@ class CPUStressEngine:
             if stop_ev.is_set():
                 break
             zlib.compress(payload, 5)
+            # Don't count an iteration that finished after Stop was signalled
+            if stop_ev.is_set():
+                break
             counts[idx] += 1
 
     def stop(self, timeout: float = 1.5) -> None:
@@ -137,8 +143,10 @@ class CPUStressEngine:
             return
         self._stop_event.set()
         self._stopped_mono = time.monotonic()
+        deadline = self._stopped_mono + max(0.05, float(timeout))
         for t in self._threads:
-            t.join(timeout=timeout)
+            remaining = max(0.0, deadline - time.monotonic())
+            t.join(timeout=remaining)
         self._threads.clear()
         self._running = False
 
@@ -219,6 +227,8 @@ class StressResult:
     gpu_power_avg_w: Optional[float] = None
     hottest_core: Optional[str] = None
     recording_csv: Optional[str] = None
+    gpu_error: Optional[str] = None
+    aborted_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -252,6 +262,8 @@ class StressResult:
             gpu_power_avg_w=raw.get("gpu_power_avg_w"),
             hottest_core=raw.get("hottest_core"),
             recording_csv=raw.get("recording_csv"),
+            gpu_error=raw.get("gpu_error"),
+            aborted_reason=raw.get("aborted_reason"),
         )
 
 
@@ -263,13 +275,18 @@ def build_stress_result(
     completed: bool,
     summary: Optional[RecordingSummary],
     recording_csv: Optional[Path] = None,
+    gpu_error: Optional[str] = None,
+    aborted_reason: Optional[str] = None,
 ) -> StressResult:
     """Assemble a complete StressResult from engine counters and recorded telemetry."""
     safe_elapsed = max(0.01, float(elapsed_sec))
     cpu_rate = round(cpu_engine.total_units() / safe_elapsed, 2)
     cpu_score = int(round(cpu_rate * CPU_SCORE_SCALE))
     res_key, _, _ = resolve_gpu_resolution(cfg.gpu_resolution)
-    gpu_score, gpu_fps = compute_gpu_score(gpu_frames, safe_elapsed, cfg.enable_gpu, res_key)
+    if gpu_error:
+        gpu_score, gpu_fps = 0, None
+    else:
+        gpu_score, gpu_fps = compute_gpu_score(gpu_frames, safe_elapsed, cfg.enable_gpu, res_key)
     total_score = cpu_score + gpu_score
 
     hottest_core: Optional[str] = None
@@ -308,6 +325,8 @@ def build_stress_result(
         gpu_power_avg_w=summary.gpu_power_avg_w if summary else None,
         hottest_core=hottest_core,
         recording_csv=str(recording_csv) if recording_csv else None,
+        gpu_error=gpu_error,
+        aborted_reason=aborted_reason,
     )
 
 
@@ -325,13 +344,13 @@ class StressLeaderboardStore:
             if not isinstance(raw, list):
                 return []
             return [StressResult.from_dict(item) for item in raw if isinstance(item, dict)]
-        except Exception:
+        except Exception as exc:
+            log_exception("StressLeaderboardStore.load", exc)
             return []
 
     def save_all(self, results: List[StressResult]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = [r.to_dict() for r in results]
-        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_text(self.path, json.dumps(payload, indent=2), encoding="utf-8")
 
     def add(self, result: StressResult) -> List[StressResult]:
         items = self.load()
@@ -355,13 +374,12 @@ class StressLeaderboardStore:
         self.save_all(items)
         return items
 
-    def ranked(self, mode_filter: Optional[str] = None) -> List[StressResult]:
-        """Return results sorted highest Total Score first, optionally filtered by mode_key."""
+    def ranked(self, mode_filter: Optional[str] = None, resolution_filter: Optional[str] = None) -> List[StressResult]:
+        """Return results sorted highest Total Score first, optionally filtered by exact mode_key."""
         items = self.load()
         if mode_filter and mode_filter != "all":
-            if mode_filter == "single":
-                items = [r for r in items if r.single_core]
-            else:
-                items = [r for r in items if r.mode_key == mode_filter]
+            items = [r for r in items if r.mode_key == mode_filter]
+        if resolution_filter and resolution_filter != "all":
+            items = [r for r in items if r.gpu_resolution == resolution_filter]
         items.sort(key=lambda r: (r.total_score, r.cpu_score, r.timestamp), reverse=True)
         return items

@@ -3,9 +3,45 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from typing import Callable, Deque, List, Optional
 
 from ..models import TelemetrySample
+
+
+def sample_time(sample: TelemetrySample) -> float:
+    """Return monotonic timestamp when available (NTP-safe), else wall-clock timestamp."""
+    return sample.monotonic_ts if sample.monotonic_ts is not None else sample.timestamp
+
+
+@dataclass(slots=True)
+class BaselineStats:
+    """Single-pass rolling baseline statistics computed from the ring buffer."""
+
+    frame_time_ms: Optional[float] = None
+    cpu_clock_mhz: Optional[float] = None
+    gpu_clock_mhz: Optional[float] = None
+    gpu_load_pct: Optional[float] = None
+    page_reads_per_sec: Optional[float] = None
+
+
+def _robust_median_mean(vals: List[float], prefer_high_tail: bool = False) -> Optional[float]:
+    """Compute a spike-resistant baseline mean using median trimming where enough samples exist."""
+    n = len(vals)
+    if n == 0:
+        return None
+    if n < 6:
+        return sum(vals) / n
+    s = sorted(vals)
+    if prefer_high_tail:
+        # For clocks/GPU load, drop bottom 25% so ongoing throttling doesn't depress its own baseline
+        cut = max(0, n // 4)
+        sub = s[cut:]
+        return sum(sub) / len(sub) if sub else s[-1]
+    # For frame times / page reads, use middle-to-lower 80% so prolonged spikes don't inflate baseline
+    hi = max(1, int(n * 0.85))
+    sub = s[:hi]
+    return sum(sub) / len(sub) if sub else s[0]
 
 
 class TelemetryRingBuffer:
@@ -18,9 +54,12 @@ class TelemetryRingBuffer:
         self._buf: Deque[TelemetrySample] = deque(maxlen=maxlen)
 
     def append(self, sample: TelemetrySample) -> None:
+        if self._buf and sample_time(sample) < sample_time(self._buf[-1]) - 1.0:
+            # Clock jump or mode reset -> clear stale history
+            self._buf.clear()
         self._buf.append(sample)
-        cutoff = sample.timestamp - self.max_seconds
-        while len(self._buf) > 2 and self._buf[0].timestamp < cutoff:
+        cutoff = sample_time(sample) - self.max_seconds
+        while len(self._buf) > 2 and sample_time(self._buf[0]) < cutoff:
             self._buf.popleft()
 
     def __len__(self) -> int:
@@ -33,21 +72,67 @@ class TelemetryRingBuffer:
         return list(self._buf)
 
     def recent(self, count: int = 2) -> List[TelemetrySample]:
-        """Return up to the last `count` samples (most recent at the end)."""
-        if count <= 0 or not self._buf:
+        """Return up to the last `count` samples (most recent at the end) without copying full deque."""
+        n = len(self._buf)
+        if count <= 0 or n == 0:
             return []
-        items = list(self._buf)
-        return items[-count:]
+        take = min(count, n)
+        out: List[TelemetrySample] = []
+        it = reversed(self._buf)
+        for _ in range(take):
+            out.append(next(it))
+        out.reverse()
+        return out
 
     def baseline(self, window_sec: float = 10.0, exclude_latest: int = 2) -> List[TelemetrySample]:
         """Return samples from the preceding `window_sec`, excluding the latest spike window."""
-        if len(self._buf) <= exclude_latest:
+        n = len(self._buf)
+        if n <= exclude_latest:
             return []
-        items = list(self._buf)
-        latest_ts = items[-1].timestamp
-        pool = items[:-exclude_latest] if exclude_latest > 0 else items
+        latest_ts = sample_time(self._buf[-1])
         cutoff = latest_ts - window_sec
-        return [s for s in pool if s.timestamp >= cutoff]
+        out: List[TelemetrySample] = []
+        it = reversed(self._buf)
+        for _ in range(max(0, exclude_latest)):
+            next(it, None)
+        for s in it:
+            if sample_time(s) < cutoff:
+                break
+            out.append(s)
+        out.reverse()
+        return out
+
+    def baseline_stats(self, window_sec: float = 10.0, exclude_latest: int = 2) -> BaselineStats:
+        """Compute all rolling baseline metrics in a single reverse pass (spike-resistant)."""
+        pool = self.baseline(window_sec, exclude_latest)
+        if not pool:
+            return BaselineStats()
+
+        fts: List[float] = []
+        cpu_clks: List[float] = []
+        gpu_clks: List[float] = []
+        gpu_loads: List[float] = []
+        page_reads: List[float] = []
+
+        for s in pool:
+            ft = s.fps.frame_time_ms
+            if ft is not None and ft > 0:
+                fts.append(ft)
+            if s.cpu_clock_mhz is not None and s.cpu_clock_mhz > 0:
+                cpu_clks.append(s.cpu_clock_mhz)
+            if s.gpu_clock_mhz is not None and s.gpu_clock_mhz > 0:
+                gpu_clks.append(s.gpu_clock_mhz)
+            if s.gpu_load_pct is not None:
+                gpu_loads.append(s.gpu_load_pct)
+            page_reads.append(s.page_reads_per_sec)
+
+        return BaselineStats(
+            frame_time_ms=_robust_median_mean(fts, prefer_high_tail=False),
+            cpu_clock_mhz=_robust_median_mean(cpu_clks, prefer_high_tail=True),
+            gpu_clock_mhz=_robust_median_mean(gpu_clks, prefer_high_tail=True),
+            gpu_load_pct=_robust_median_mean(gpu_loads, prefer_high_tail=True),
+            page_reads_per_sec=_robust_median_mean(page_reads, prefer_high_tail=False),
+        )
 
     @staticmethod
     def _mean_attr(samples: List[TelemetrySample], getter: Callable[[TelemetrySample], Optional[float]]) -> Optional[float]:

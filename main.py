@@ -140,8 +140,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         config.sources.presentmon_path = args.presentmon
     if args.lhm_dll:
         config.sources.lhm_dll_path = args.lhm_dll
-    if args.interval_ms:
-        config.polling.fast_interval_ms = max(100, args.interval_ms)
+    if args.interval_ms is not None:
+        config.polling.fast_interval_ms = max(100, min(2000, args.interval_ms))
 
     if args.headless:
         return run_headless(

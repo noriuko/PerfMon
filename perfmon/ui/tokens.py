@@ -183,6 +183,14 @@ def pick_font(candidates: Iterable[str], fallback: str = "Segoe UI") -> str:
     return fallback
 
 
+def resolve_ui_fonts() -> tuple[str, str, str]:
+    """Return canonical (display, sans, mono) font families for PerfMon."""
+    f_disp = pick_font(["Fraunces", "Plus Jakarta Sans", "Georgia"], fallback="Georgia")
+    f_sans = pick_font(["Inter", "DM Sans", "Segoe UI Variable Text", "Segoe UI"], fallback="Segoe UI")
+    f_mono = pick_font(["Cascadia Mono", "Consolas"], fallback="Consolas")
+    return f_disp, f_sans, f_mono
+
+
 def make_qfont(
     family: str,
     px_size: int,

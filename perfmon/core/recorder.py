@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import array
 import csv
+import io
 import json
 import math
 import re
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..models import SpikeEvent, TelemetrySample
+from .io_utils import atomic_write_text
 
 
 MIN_RECORD_SECONDS = 5
@@ -45,7 +48,7 @@ def _max(vals: List[float]) -> Optional[float]:
     return round(max(vals), 2) if vals else None
 
 
-@dataclass
+@dataclass(slots=True)
 class RecordedSample:
     """Compact per-tick snapshot stored during a recording session."""
 
@@ -60,8 +63,8 @@ class RecordedSample:
     cpu_clock_mhz: Optional[float]
     cpu_temp_c: Optional[float]
     cpu_power_w: Optional[float] = None
-    cpu_per_core_clock_mhz: List[float] = field(default_factory=list)
-    cpu_per_core_temp_c: List[float] = field(default_factory=list)
+    cpu_per_core_clock_mhz: List[Optional[float]] = field(default_factory=list)
+    cpu_per_core_temp_c: List[Optional[float]] = field(default_factory=list)
     gpu_load_pct: Optional[float] = None
     gpu_clock_mhz: Optional[float] = None
     gpu_temp_c: Optional[float] = None
@@ -140,6 +143,7 @@ class RecordingSummary:
     spikes_by_cause: Dict[str, int] = field(default_factory=dict)
     samples: List[RecordedSample] = field(default_factory=list)
     events: List[SpikeEvent] = field(default_factory=list)
+    core_labels: List[str] = field(default_factory=list)
 
     def summary_rows(self) -> List[tuple[str, str]]:
         """Return ordered (Metric, Value) pairs for display and CSV/TXT export."""
@@ -159,7 +163,7 @@ class RecordingSummary:
             ("FPS 0.1% Low", _fmt(self.fps_0_1pct_low, " fps")),
             ("FPS Min / Max", f"{_fmt(self.fps_min)} / {_fmt(self.fps_max)} fps" if self.fps_min is not None else "N/A"),
             ("Frame Time Avg", _fmt(self.ft_avg_ms, " ms", 2)),
-            ("Frame Time 99th % / Max", f"{_fmt(self.ft_p99_ms, '', 2)} / {_fmt(self.ft_max_ms, '', 2)} ms" if self.ft_avg_ms is not None else "N/A"),
+            ("Frame Time 99th % / Max", f"{_fmt(self.ft_p99_ms, '', 2)} / {_fmt(self.ft_max_ms, '', 2)} ms" if (self.ft_p99_ms is not None or self.ft_max_ms is not None) else "N/A"),
             ("CPU Usage Avg / Max", f"{_fmt(self.cpu_load_avg, '%')} / {_fmt(self.cpu_load_max, '%')}"),
             ("CPU Clock Avg / Max", f"{_fmt(self.cpu_clock_avg_mhz, ' MHz', 0)} / {_fmt(self.cpu_clock_max_mhz, ' MHz', 0)}" if self.cpu_clock_avg_mhz is not None else "N/A"),
             ("CPU Temp Avg / Max", f"{_fmt(self.cpu_temp_avg_c, ' °C')} / {_fmt(self.cpu_temp_max_c, ' °C')}" if self.cpu_temp_avg_c is not None else "N/A"),
@@ -176,9 +180,9 @@ class RecordingSummary:
         for cause, count in self.spikes_by_cause.items():
             rows.append((f"  Spike: {cause}", str(count)))
         if self.per_core_stats:
-            temps_valid = [c for c in self.per_core_stats if c.temp_avg_c is not None]
+            temps_valid = [c for c in self.per_core_stats if c.temp_max_c is not None]
             if temps_valid:
-                hottest = max(temps_valid, key=lambda c: c.temp_avg_c or -1.0)
+                hottest = max(temps_valid, key=lambda c: c.temp_max_c or -1.0)
                 rows.append(
                     (
                         "Hottest Core",
@@ -211,87 +215,97 @@ class RecordingSummary:
             lines.append(f"{k:<{pad}}: {v}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _sanitize_col_label(label: str) -> str:
+        clean = re.sub(r"\s*#?\s*(\d+)", r"\1", label.strip())
+        clean = re.sub(r"[^A-Za-z0-9_-]+", "_", clean).strip("_")
+        return clean or "Core"
+
     def export_csv(self, output_path: Path) -> Path:
-        """Export summary header + full per-sample time series to CSV."""
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(["# SUMMARY", "Value"])
-            for k, v in self.summary_rows():
-                writer.writerow([k, v])
-            writer.writerow([])
-            max_core_clks = max((len(s.cpu_per_core_clock_mhz) for s in self.samples), default=0)
-            max_core_tmps = max((len(s.cpu_per_core_temp_c) for s in self.samples), default=0)
-            num_cores = max(max_core_clks, max_core_tmps)
-            header = [
-                "Time",
-                "ElapsedSec",
-                "Process",
-                "FPS",
-                "FPS_1PctLow",
-                "FrameTimeMs",
-                "MaxFrameTimeMs",
-                "CPU_LoadPct",
-                "CPU_ClockMHz",
-                "CPU_TempC",
-                "CPU_PowerW",
-                "GPU_LoadPct",
-                "GPU_ClockMHz",
-                "GPU_TempC",
-                "GPU_PowerW",
-                "RAM_Pct",
-                "RAM_GB",
-                "PageReadsPerSec",
+        """Export summary header + full per-sample time series to CSV atomically."""
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        writer.writerow(["# SUMMARY", "Value"])
+        for k, v in self.summary_rows():
+            writer.writerow([k, v])
+        writer.writerow([])
+        max_core_clks = max((len(s.cpu_per_core_clock_mhz) for s in self.samples), default=0)
+        max_core_tmps = max((len(s.cpu_per_core_temp_c) for s in self.samples), default=0)
+        num_cores = max(max_core_clks, max_core_tmps)
+        header = [
+            "Time",
+            "ElapsedSec",
+            "Process",
+            "FPS",
+            "FPS_1PctLow",
+            "FrameTimeMs",
+            "MaxFrameTimeMs",
+            "CPU_LoadPct",
+            "CPU_ClockMHz",
+            "CPU_TempC",
+            "CPU_PowerW",
+            "GPU_LoadPct",
+            "GPU_ClockMHz",
+            "GPU_TempC",
+            "GPU_PowerW",
+            "RAM_Pct",
+            "RAM_GB",
+            "PageReadsPerSec",
+        ]
+        for i in range(num_cores):
+            if i < len(self.core_labels):
+                core_tag = self._sanitize_col_label(self.core_labels[i])
+            elif i < len(self.per_core_stats):
+                core_tag = self._sanitize_col_label(self.per_core_stats[i].label)
+            else:
+                core_tag = f"Core{i + 1}"
+            if max_core_clks > i:
+                header.append(f"{core_tag}_ClockMHz")
+            if max_core_tmps > i:
+                header.append(f"{core_tag}_TempC")
+        writer.writerow(header)
+        for s in self.samples:
+            row = [
+                datetime.fromtimestamp(s.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                f"{s.elapsed_sec:.2f}",
+                s.process_name or "",
+                f"{s.fps:.1f}" if s.fps is not None else "",
+                f"{s.fps_1pct_low:.1f}" if s.fps_1pct_low is not None else "",
+                f"{s.frame_time_ms:.2f}" if s.frame_time_ms is not None else "",
+                f"{s.max_frame_time_ms:.2f}" if s.max_frame_time_ms is not None else "",
+                f"{s.cpu_load_pct:.1f}",
+                f"{s.cpu_clock_mhz:.0f}" if s.cpu_clock_mhz is not None else "",
+                f"{s.cpu_temp_c:.1f}" if s.cpu_temp_c is not None else "",
+                f"{s.cpu_power_w:.1f}" if s.cpu_power_w is not None else "",
+                f"{s.gpu_load_pct:.1f}" if s.gpu_load_pct is not None else "",
+                f"{s.gpu_clock_mhz:.0f}" if s.gpu_clock_mhz is not None else "",
+                f"{s.gpu_temp_c:.1f}" if s.gpu_temp_c is not None else "",
+                f"{s.gpu_power_w:.1f}" if s.gpu_power_w is not None else "",
+                f"{s.ram_used_pct:.1f}",
+                f"{s.ram_used_gb:.2f}",
+                f"{s.page_reads_per_sec:.1f}",
             ]
             for i in range(num_cores):
                 if max_core_clks > i:
-                    header.append(f"Core{i + 1}_ClockMHz")
+                    v = s.cpu_per_core_clock_mhz[i] if i < len(s.cpu_per_core_clock_mhz) else None
+                    row.append(f"{v:.0f}" if v is not None else "")
                 if max_core_tmps > i:
-                    header.append(f"Core{i + 1}_TempC")
-            writer.writerow(header)
-            for s in self.samples:
-                row = [
-                    datetime.fromtimestamp(s.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                    f"{s.elapsed_sec:.2f}",
-                    s.process_name or "",
-                    f"{s.fps:.1f}" if s.fps is not None else "",
-                    f"{s.fps_1pct_low:.1f}" if s.fps_1pct_low is not None else "",
-                    f"{s.frame_time_ms:.2f}" if s.frame_time_ms is not None else "",
-                    f"{s.max_frame_time_ms:.2f}" if s.max_frame_time_ms is not None else "",
-                    f"{s.cpu_load_pct:.1f}",
-                    f"{s.cpu_clock_mhz:.0f}" if s.cpu_clock_mhz is not None else "",
-                    f"{s.cpu_temp_c:.1f}" if s.cpu_temp_c is not None else "",
-                    f"{s.cpu_power_w:.1f}" if s.cpu_power_w is not None else "",
-                    f"{s.gpu_load_pct:.1f}" if s.gpu_load_pct is not None else "",
-                    f"{s.gpu_clock_mhz:.0f}" if s.gpu_clock_mhz is not None else "",
-                    f"{s.gpu_temp_c:.1f}" if s.gpu_temp_c is not None else "",
-                    f"{s.gpu_power_w:.1f}" if s.gpu_power_w is not None else "",
-                    f"{s.ram_used_pct:.1f}",
-                    f"{s.ram_used_gb:.2f}",
-                    f"{s.page_reads_per_sec:.1f}",
-                ]
-                for i in range(num_cores):
-                    if max_core_clks > i:
-                        v = s.cpu_per_core_clock_mhz[i] if i < len(s.cpu_per_core_clock_mhz) else None
-                        row.append(f"{v:.0f}" if v is not None else "")
-                    if max_core_tmps > i:
-                        v = s.cpu_per_core_temp_c[i] if i < len(s.cpu_per_core_temp_c) else None
-                        row.append(f"{v:.1f}" if v is not None else "")
-                writer.writerow(row)
+                    v = s.cpu_per_core_temp_c[i] if i < len(s.cpu_per_core_temp_c) else None
+                    row.append(f"{v:.1f}" if v is not None else "")
+            writer.writerow(row)
+        atomic_write_text(output_path, buf.getvalue(), encoding="utf-8", newline="")
         return output_path
 
     def export_txt(self, output_path: Path) -> Path:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [self.format_report_text()]
         if self.events:
             lines.extend(["", "=== Classified Lag Spikes ==="])
             for ev in self.events:
                 lines.append(ev.format_line())
-        output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write_text(output_path, "\n".join(lines) + "\n", encoding="utf-8")
         return output_path
 
-    def export_json(self, output_path: Path) -> Path:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+    def export_json(self, output_path: Path, include_samples: bool = True) -> Path:
         payload = {
             "summary": {k: v for k, v in self.summary_rows()},
             "metrics": {
@@ -306,18 +320,25 @@ class RecordingSummary:
                 "cpu_load_avg": self.cpu_load_avg,
                 "cpu_load_max": self.cpu_load_max,
                 "cpu_clock_avg_mhz": self.cpu_clock_avg_mhz,
+                "cpu_clock_max_mhz": self.cpu_clock_max_mhz,
                 "cpu_temp_avg_c": self.cpu_temp_avg_c,
                 "cpu_temp_max_c": self.cpu_temp_max_c,
                 "cpu_power_avg_w": self.cpu_power_avg_w,
                 "cpu_power_max_w": self.cpu_power_max_w,
                 "gpu_load_avg": self.gpu_load_avg,
+                "gpu_load_max": self.gpu_load_max,
                 "gpu_clock_avg_mhz": self.gpu_clock_avg_mhz,
+                "gpu_clock_max_mhz": self.gpu_clock_max_mhz,
                 "gpu_temp_avg_c": self.gpu_temp_avg_c,
                 "gpu_temp_max_c": self.gpu_temp_max_c,
                 "gpu_power_avg_w": self.gpu_power_avg_w,
                 "gpu_power_max_w": self.gpu_power_max_w,
                 "ram_pct_avg": self.ram_pct_avg,
+                "ram_pct_max": self.ram_pct_max,
                 "ram_gb_avg": self.ram_gb_avg,
+                "ram_gb_max": self.ram_gb_max,
+                "page_reads_avg": self.page_reads_avg,
+                "page_reads_max": self.page_reads_max,
                 "spike_count": self.spike_count,
                 "spikes_by_cause": self.spikes_by_cause,
             },
@@ -344,19 +365,43 @@ class RecordingSummary:
                 for ev in self.events
             ],
         }
-        output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        if include_samples:
+            payload["samples"] = [
+                {
+                    "t": round(s.elapsed_sec, 2),
+                    "proc": s.process_name,
+                    "fps": s.fps,
+                    "ft_ms": s.frame_time_ms,
+                    "ft_max_ms": s.max_frame_time_ms,
+                    "cpu_pct": s.cpu_load_pct,
+                    "cpu_mhz": s.cpu_clock_mhz,
+                    "cpu_c": s.cpu_temp_c,
+                    "cpu_w": s.cpu_power_w,
+                    "gpu_pct": s.gpu_load_pct,
+                    "gpu_mhz": s.gpu_clock_mhz,
+                    "gpu_c": s.gpu_temp_c,
+                    "gpu_w": s.gpu_power_w,
+                    "ram_pct": s.ram_used_pct,
+                    "page_reads": s.page_reads_per_sec,
+                }
+                for s in self.samples
+            ]
+        atomic_write_text(output_path, json.dumps(payload, indent=2), encoding="utf-8")
         return output_path
 
 
 class SessionRecorder:
-    """Records telemetry samples & lag spikes for a configured duration (5s .. 60m)."""
+    """Records telemetry samples, raw frame times & lag spikes for 5s .. 60m."""
 
     def __init__(self) -> None:
         self.recording: bool = False
         self.label: str = ""
         self.target_duration_sec: float = 60.0
         self.started_at: float = 0.0
+        self._started_mono: float = 0.0
+        self._paused_offset_sec: float = 0.0
         self._samples: List[RecordedSample] = []
+        self._raw_frame_times: "array.array[float]" = array.array("f")
         self._events: List[SpikeEvent] = []
         self._gpu_name: Optional[str] = None
         self._core_labels: List[str] = []
@@ -367,16 +412,25 @@ class SessionRecorder:
         self.label = label.strip()
         self.target_duration_sec = clamped
         self.started_at = time.time()
+        self._started_mono = time.monotonic()
+        self._paused_offset_sec = 0.0
         self._samples = []
+        self._raw_frame_times = array.array("f")
         self._events = []
         self._gpu_name = None
         self._core_labels = []
 
+    def add_pause_duration(self, seconds: float) -> None:
+        """Exclude time spent paused from the recording countdown and elapsed duration."""
+        if self.recording and seconds > 0:
+            self._paused_offset_sec += seconds
+
     def elapsed_seconds(self, now: Optional[float] = None) -> float:
         if not self.recording:
             return 0.0
-        t = now if now is not None else time.time()
-        return max(0.0, t - self.started_at)
+        if now is not None:
+            return max(0.0, now - self.started_at - self._paused_offset_sec)
+        return max(0.0, time.monotonic() - self._started_mono - self._paused_offset_sec)
 
     def remaining_seconds(self, now: Optional[float] = None) -> float:
         if not self.recording:
@@ -393,7 +447,16 @@ class SessionRecorder:
         if sample.cpu_core_labels and len(sample.cpu_core_labels) > len(self._core_labels):
             self._core_labels = list(sample.cpu_core_labels)
 
-        elapsed = max(0.0, sample.timestamp - self.started_at)
+        if sample.monotonic_ts is not None:
+            elapsed = max(0.0, sample.monotonic_ts - self._started_mono - self._paused_offset_sec)
+        else:
+            elapsed = max(0.0, sample.timestamp - self.started_at - self._paused_offset_sec)
+
+        if sample.fps.raw_frame_times_ms:
+            for ft in sample.fps.raw_frame_times_ms:
+                if 0.2 <= ft <= 5000.0:
+                    self._raw_frame_times.append(float(ft))
+
         self._samples.append(
             RecordedSample(
                 timestamp=sample.timestamp,
@@ -426,14 +489,16 @@ class SessionRecorder:
     def stop(self) -> RecordingSummary:
         """Finalize recording and compute aggregated benchmark summary."""
         ended_at = time.time()
+        ended_mono = time.monotonic()
         self.recording = False
         samples = self._samples
         events = self._events
+        raw_fts = self._raw_frame_times
 
         actual_dur = (
-            max(0.0, samples[-1].timestamp - self.started_at)
+            max(0.0, samples[-1].elapsed_sec)
             if samples
-            else max(0.0, ended_at - self.started_at)
+            else max(0.0, ended_mono - self._started_mono - self._paused_offset_sec)
         )
 
         procs = [s.process_name for s in samples if s.process_name]
@@ -447,14 +512,25 @@ class SessionRecorder:
             if (s.max_frame_time_ms or s.frame_time_ms) is not None
         ]
 
-        # Compute true session 1% and 0.1% lows from recorded frame times (fallback to fps_vals)
+        # Prefer TRUE per-frame times when captured (eliminates window-max distortion!)
         fps_1pct: Optional[float] = None
         fps_0_1pct: Optional[float] = None
         ft_p99: Optional[float] = None
-        if peak_ft_vals:
-            sorted_ft = sorted(peak_ft_vals)
-            ft_p99 = round(_percentile(sorted_ft, 99.0), 2)
+        ft_avg_val: Optional[float] = None
+        ft_max_val: Optional[float] = None
+        fps_avg: Optional[float] = None
+        fps_min_val: Optional[float] = _min(fps_vals)
+        fps_max_val: Optional[float] = _max(fps_vals)
+
+        if raw_fts:
+            sorted_ft = sorted(raw_fts)
             n = len(sorted_ft)
+            mean_ft = sum(sorted_ft) / n
+            ft_avg_val = round(mean_ft, 2)
+            ft_max_val = round(sorted_ft[-1], 2)
+            ft_p99 = round(_percentile(sorted_ft, 99.0), 2)
+            if mean_ft > 0:
+                fps_avg = round(1000.0 / mean_ft, 1)
             tail_1 = sorted_ft[-max(1, int(math.ceil(n * 0.01))):]
             tail_01 = sorted_ft[-max(1, int(math.ceil(n * 0.001))):]
             mean_1 = sum(tail_1) / len(tail_1)
@@ -463,22 +539,34 @@ class SessionRecorder:
                 fps_1pct = round(1000.0 / mean_1, 1)
             if mean_01 > 0:
                 fps_0_1pct = round(1000.0 / mean_01, 1)
-
-        # Prefer mean from frame_time_ms if available (harmonic mean = true FPS over time)
-        fps_avg: Optional[float] = None
-        if ft_vals:
-            mean_ft = sum(ft_vals) / len(ft_vals)
-            if mean_ft > 0:
-                fps_avg = round(1000.0 / mean_ft, 1)
-        elif fps_vals:
-            fps_avg = _avg(fps_vals)
+        else:
+            if peak_ft_vals:
+                sorted_ft = sorted(peak_ft_vals)
+                ft_p99 = round(_percentile(sorted_ft, 99.0), 2)
+                ft_max_val = round(sorted_ft[-1], 2)
+                n = len(sorted_ft)
+                tail_1 = sorted_ft[-max(1, int(math.ceil(n * 0.01))):]
+                tail_01 = sorted_ft[-max(1, int(math.ceil(n * 0.001))):]
+                mean_1 = sum(tail_1) / len(tail_1)
+                mean_01 = sum(tail_01) / len(tail_01)
+                if mean_1 > 0:
+                    fps_1pct = round(1000.0 / mean_1, 1)
+                if mean_01 > 0:
+                    fps_0_1pct = round(1000.0 / mean_01, 1)
+            if ft_vals:
+                mean_ft = sum(ft_vals) / len(ft_vals)
+                ft_avg_val = round(mean_ft, 2)
+                if mean_ft > 0:
+                    fps_avg = round(1000.0 / mean_ft, 1)
+            elif fps_vals:
+                fps_avg = _avg(fps_vals)
 
         cpu_loads = [s.cpu_load_pct for s in samples]
         cpu_clocks = [s.cpu_clock_mhz for s in samples if s.cpu_clock_mhz is not None]
         cpu_temps = [s.cpu_temp_c for s in samples if s.cpu_temp_c is not None]
         cpu_powers = [s.cpu_power_w for s in samples if s.cpu_power_w is not None]
 
-        # Aggregate per-core clocks & temps across the session
+        # Aggregate aligned per-core clocks & temps (skip None entries cleanly)
         num_cores = max(
             max((len(s.cpu_per_core_clock_mhz) for s in samples), default=0),
             max((len(s.cpu_per_core_temp_c) for s in samples), default=0),
@@ -486,8 +574,16 @@ class SessionRecorder:
         per_core_stats: List[CoreRecordingStat] = []
         for idx in range(num_cores):
             lbl = self._core_labels[idx] if idx < len(self._core_labels) else f"Core #{idx + 1}"
-            c_clks = [s.cpu_per_core_clock_mhz[idx] for s in samples if idx < len(s.cpu_per_core_clock_mhz)]
-            c_tmps = [s.cpu_per_core_temp_c[idx] for s in samples if idx < len(s.cpu_per_core_temp_c)]
+            c_clks = [
+                s.cpu_per_core_clock_mhz[idx]
+                for s in samples
+                if idx < len(s.cpu_per_core_clock_mhz) and s.cpu_per_core_clock_mhz[idx] is not None
+            ]
+            c_tmps = [
+                s.cpu_per_core_temp_c[idx]
+                for s in samples
+                if idx < len(s.cpu_per_core_temp_c) and s.cpu_per_core_temp_c[idx] is not None
+            ]
             per_core_stats.append(
                 CoreRecordingStat(
                     label=lbl,
@@ -520,13 +616,13 @@ class SessionRecorder:
             process_name=main_proc,
             gpu_name=self._gpu_name,
             fps_avg=fps_avg,
-            fps_min=_min(fps_vals),
-            fps_max=_max(fps_vals),
+            fps_min=fps_min_val,
+            fps_max=fps_max_val,
             fps_1pct_low=fps_1pct,
             fps_0_1pct_low=fps_0_1pct,
-            ft_avg_ms=_avg(ft_vals),
+            ft_avg_ms=ft_avg_val,
             ft_p99_ms=ft_p99,
-            ft_max_ms=_max(peak_ft_vals),
+            ft_max_ms=ft_max_val,
             cpu_load_avg=_avg(cpu_loads),
             cpu_load_max=_max(cpu_loads),
             cpu_clock_avg_mhz=_avg(cpu_clocks),
@@ -554,6 +650,7 @@ class SessionRecorder:
             spikes_by_cause=cause_counts,
             samples=list(samples),
             events=list(events),
+            core_labels=list(self._core_labels),
         )
 
 
@@ -675,6 +772,7 @@ def _load_recording_json(path: Path) -> LoadedRecording:
         "cpu_load_avg",
         "cpu_load_max",
         "cpu_clock_avg_mhz",
+        "cpu_clock_max_mhz",
         "cpu_temp_avg_c",
         "cpu_temp_max_c",
         "cpu_power_avg_w",
@@ -682,12 +780,17 @@ def _load_recording_json(path: Path) -> LoadedRecording:
         "gpu_load_avg",
         "gpu_load_max",
         "gpu_clock_avg_mhz",
+        "gpu_clock_max_mhz",
         "gpu_temp_avg_c",
         "gpu_temp_max_c",
         "gpu_power_avg_w",
         "gpu_power_max_w",
         "ram_pct_avg",
+        "ram_pct_max",
         "ram_gb_avg",
+        "ram_gb_max",
+        "page_reads_avg",
+        "page_reads_max",
         "spike_count",
     ]
     metrics = {k: _to_opt_float(m.get(k)) for k in metric_keys}
@@ -810,11 +913,11 @@ _COMPARISON_SPECS: List[Tuple[str, str, str, int, str]] = [
     ("CPU Usage Avg", "cpu_load_avg", "%", 1, "neutral"),
     ("CPU Temp Avg", "cpu_temp_avg_c", " °C", 1, "lower"),
     ("CPU Temp Max", "cpu_temp_max_c", " °C", 1, "lower"),
-    ("CPU Power Avg", "cpu_power_avg_w", " W", 1, "lower"),
+    ("CPU Power Avg", "cpu_power_avg_w", " W", 1, "neutral"),
     ("GPU Usage Avg", "gpu_load_avg", "%", 1, "neutral"),
     ("GPU Temp Avg", "gpu_temp_avg_c", " °C", 1, "lower"),
     ("GPU Temp Max", "gpu_temp_max_c", " °C", 1, "lower"),
-    ("GPU Power Avg", "gpu_power_avg_w", " W", 1, "lower"),
+    ("GPU Power Avg", "gpu_power_avg_w", " W", 1, "neutral"),
     ("RAM Usage Avg", "ram_pct_avg", "%", 1, "lower"),
     ("Total Lag Spikes", "spike_count", "", 0, "lower"),
 ]
@@ -856,12 +959,12 @@ def compare_recordings(
         sign = "+" if delta > deadzone else ""
         delta_str = f"{sign}{delta:.{prec}f}{unit}"
 
-        if abs(a) > 1e-9:
+        if abs(delta) <= deadzone:
+            pct_str = "0.0%"
+        elif abs(a) > 1e-9:
             pct = (delta / abs(a)) * 100.0
             pct_sign = "+" if pct > 0.05 else ""
             pct_str = f"{pct_sign}{pct:.1f}%"
-        elif abs(delta) <= deadzone:
-            pct_str = "0.0%"
         else:
             pct_str = "—"
 
@@ -940,15 +1043,15 @@ def export_comparison_csv(
     rows: List[ComparisonRow],
     output_path: Path,
 ) -> Path:
-    """Export the side-by-side comparison table to CSV."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["# COMPARISON", headline])
-        writer.writerow(["Baseline (A)", run_a.display_name, run_a.process_name, run_a.duration])
-        writer.writerow(["Target (B)", run_b.display_name, run_b.process_name, run_b.duration])
-        writer.writerow([])
-        writer.writerow(["Metric", "Baseline (A)", "Target (B)", "Delta", "Change %", "Verdict"])
-        for r in rows:
-            writer.writerow([r.metric, r.val_a, r.val_b, r.delta_str, r.pct_str, r.verdict])
+    """Export the side-by-side comparison table to CSV atomically."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow(["# COMPARISON", headline])
+    writer.writerow(["Baseline (A)", run_a.display_name, run_a.process_name, run_a.duration])
+    writer.writerow(["Target (B)", run_b.display_name, run_b.process_name, run_b.duration])
+    writer.writerow([])
+    writer.writerow(["Metric", "Baseline (A)", "Target (B)", "Delta", "Change %", "Verdict"])
+    for r in rows:
+        writer.writerow([r.metric, r.val_a, r.val_b, r.delta_str, r.pct_str, r.verdict])
+    atomic_write_text(output_path, buf.getvalue(), encoding="utf-8", newline="")
     return output_path

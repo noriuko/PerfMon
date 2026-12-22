@@ -6,15 +6,21 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from perfmon.collectors.hwinfo import (
     HWINFO_SIGNATURE,
+    HWiNFOMetrics,
     SENSOR_TYPE_CLOCK,
     SENSOR_TYPE_POWER,
     SENSOR_TYPE_TEMP,
     parse_hwinfo_shared_mem,
 )
-from perfmon.collectors.lhm import LibreHardwareMonitorCollector, _ensure_lhm_headless_config
+from perfmon.collectors.lhm import LHMMetrics, LibreHardwareMonitorCollector, _ensure_lhm_headless_config
+from perfmon.collectors.manager import TelemetryCollectorManager
+from perfmon.collectors.pdh import WindowsPDHCollector
+from perfmon.collectors.system import set_process_below_normal_priority
+from perfmon.config import AppConfig
 
 
 class TestLHMCollector(unittest.TestCase):
@@ -170,6 +176,84 @@ class TestLHMCollector(unittest.TestCase):
         self.assertEqual(m.cpu_per_core_clock_mhz, [4400.0, 4250.0])
         self.assertEqual(m.cpu_max_clock_mhz, 4400.0)
         self.assertEqual(m.cpu_core_labels, ["Core 0", "Core 1"])
+
+    def test_headless_config_disables_gpu_and_storage_when_nvml_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "LibreHardwareMonitor.exe"
+            fake_exe.write_bytes(b"")
+            _ensure_lhm_headless_config(fake_exe, "http://localhost:8085/data.json", enable_gpu=False)
+            cfg = (Path(tmp) / "LibreHardwareMonitor.config").read_text(encoding="utf-8")
+            self.assertIn('key="gpuMenuItem" value="false"', cfg)
+            self.assertIn('key="hddMenuItem" value="false"', cfg)
+            self.assertIn('key="storageMenuItem" value="false"', cfg)
+
+    def test_pdh_skips_gpu_3d_counter_when_fallback_disabled(self) -> None:
+        pdh = WindowsPDHCollector(include_gpu_fallback=False)
+        try:
+            self.assertFalse(pdh.gpu_3d_counter_registered)
+        finally:
+            pdh.close()
+
+    def test_ryzen_prefers_hwinfo_over_lhm_and_skips_redundant_gpu_polling(self) -> None:
+        hwinfo_sample = HWiNFOMetrics(
+            cpu_temp_c=71.2,
+            cpu_power_w=46.5,
+            cpu_avg_clock_mhz=4150.0,
+            cpu_max_clock_mhz=4400.0,
+            cpu_per_core_clock_mhz=[4400.0, 3900.0],
+            cpu_per_core_temp_c=[70.0, 72.5],
+            cpu_core_labels=["Core 0", "Core 1"],
+        )
+        lhm_sample = LHMMetrics(
+            cpu_temp_c=88.0,
+            cpu_power_w=15.0,
+            cpu_avg_clock_mhz=3000.0,
+            cpu_max_clock_mhz=3200.0,
+            cpu_per_core_clock_mhz=[3200.0, 2800.0],
+            cpu_per_core_temp_c=[],
+            cpu_core_labels=["Core #1", "Core #2"],
+        )
+
+        mock_gpu = mock.MagicMock(active=True, backend="NVML", detail="NVML (RTX 3070)")
+        mock_gpu.collect_fast.return_value = mock.MagicMock(
+            gpu_name="RTX 3070", gpu_load_pct=75.0, gpu_clock_mhz=1800.0, gpu_mem_clock_mhz=7000.0, gpu_thermal_throttle_flag=False
+        )
+        mock_gpu.collect_slow.return_value = mock.MagicMock(
+            gpu_temp_c=68.0, gpu_power_w=115.0, gpu_vram_used_mb=4096.0, gpu_vram_total_mb=8192.0
+        )
+
+        mock_hwinfo = mock.MagicMock(active=True, detail="HWiNFO64 (2 core temps)", last_metrics=hwinfo_sample)
+        mock_hwinfo.collect.return_value = hwinfo_sample
+
+        mock_lhm = mock.MagicMock(active=False, backend="None", detail="Skipped", last_metrics=lhm_sample)
+        mock_fps = mock.MagicMock(backend="None", detail="None")
+        mock_fps.collect.return_value = mock.MagicMock()
+
+        with (
+            mock.patch("perfmon.collectors.manager.is_amd_ryzen_cpu", return_value=True),
+            mock.patch("perfmon.collectors.manager.NVMLGPUCollector", return_value=mock_gpu),
+            mock.patch("perfmon.collectors.manager.WindowsPDHCollector") as mock_pdh_cls,
+            mock.patch("perfmon.collectors.manager.HWiNFOCollector", return_value=mock_hwinfo),
+            mock.patch("perfmon.collectors.manager.LibreHardwareMonitorCollector", return_value=mock_lhm) as mock_lhm_cls,
+            mock.patch("perfmon.collectors.manager.FPSCollectorManager", return_value=mock_fps),
+        ):
+            mgr = TelemetryCollectorManager(AppConfig(), demo_mode=False)
+            mock_pdh_cls.assert_called_once_with(include_gpu_fallback=False)
+            mock_lhm_cls.assert_called_once()
+            _, lhm_kwargs = mock_lhm_cls.call_args
+            self.assertFalse(lhm_kwargs["auto_launch"])
+            self.assertFalse(lhm_kwargs["enable_gpu"])
+            self.assertEqual(mgr.status.lhm_backend, "HWiNFO64")
+
+            sample = mgr.poll()
+            self.assertEqual(sample.cpu_temp_c, 71.2)
+            self.assertEqual(sample.cpu_power_w, 46.5)
+            self.assertEqual(sample.cpu_per_core_temp_c, [70.0, 72.5])
+            self.assertEqual(sample.cpu_clock_mhz, 4400.0)
+            mock_lhm.collect.assert_not_called()
+
+    def test_set_process_below_normal_priority(self) -> None:
+        self.assertTrue(set_process_below_normal_priority())
 
 
 if __name__ == "__main__":

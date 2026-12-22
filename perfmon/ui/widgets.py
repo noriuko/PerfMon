@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import TelemetrySample
-from .tokens import CozyTheme, LIGHT_THEME, make_qfont, pick_font, prefers_reduced_motion, qcolor_alpha
+from .tokens import CozyTheme, LIGHT_THEME, make_qfont, prefers_reduced_motion, qcolor_alpha, resolve_ui_fonts
 
 
 class CozyCard(QWidget):
@@ -190,6 +190,7 @@ class ToggleSwitch(QAbstractButton):
         self.setChecked(checked)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Toggle switch")
         self.setFixedSize(48, 28)
 
         self._thumb_pos: float = 1.0 if checked else 0.0
@@ -613,7 +614,7 @@ class CozyTelemetryChart(QWidget):
         self._show_cpu = True
         self._show_gpu = True
 
-        f_mono = pick_font(["Cascadia Mono", "Consolas"], fallback="Consolas")
+        _f_disp, _f_sans, f_mono = resolve_ui_fonts()
         self._axis_font = make_qfont(f_mono, 10, tabular=True)
         self.setMinimumHeight(134)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -660,6 +661,13 @@ class CozyTelemetryChart(QWidget):
         w = float(self.width())
         h = float(self.height())
         pad_l, pad_r, pad_t, pad_b = 30.0, 8.0, 12.0, 8.0
+        samples = self._samples
+        has_ft = (
+            len(samples) >= 2
+            and self._show_ft
+            and any((sm.fps.max_frame_time_ms or sm.fps.frame_time_ms) is not None for sm in samples)
+        )
+        pad_r = 38.0 if has_ft else 8.0
         plot_w = max(40.0, w - pad_l - pad_r)
         plot_h = max(40.0, h - pad_t - pad_b)
         y_bottom = pad_t + plot_h
@@ -677,34 +685,48 @@ class CozyTelemetryChart(QWidget):
                 f"{pct}",
             )
 
-        samples = self._samples
         if len(samples) < 2:
+            p.setPen(QColor(t.text_muted))
+            p.drawText(
+                QRectF(pad_l, pad_t, plot_w, plot_h),
+                Qt.AlignmentFlag.AlignCenter,
+                "Waiting for telemetry samples…",
+            )
             return
 
         n = len(samples)
         dx = plot_w / max(1, n - 1)
 
-        has_ft = self._show_ft and any((sm.fps.max_frame_time_ms or sm.fps.frame_time_ms) is not None for sm in samples)
         ft_scale_max = max(
             60.0,
             max(((sm.fps.max_frame_time_ms or sm.fps.frame_time_ms or 0.0) for sm in samples), default=60.0) * 1.12,
         )
 
-        # Frame-time spike threshold dashed line
+        # Right-side ms axis labels & frame-time spike threshold dashed line
         if has_ft:
-            ty = y_bottom - (self._ft_threshold_ms / ft_scale_max) * plot_h
-            dash_pen = QPen(QColor(t.chart_thresh_line), 1.0, Qt.PenStyle.DashLine)
-            dash_pen.setDashPattern([4.0, 4.0])
-            p.setPen(dash_pen)
-            p.drawLine(QPointF(pad_l, ty), QPointF(w - pad_r, ty))
+            p.setPen(QColor(t.accent_terracotta))
+            for frac in (0.0, 0.5, 1.0):
+                y = y_bottom - frac * plot_h
+                p.drawText(
+                    QRectF(w - pad_r + 5.0, y - 7.0, pad_r - 6.0, 14.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    f"{ft_scale_max * frac:.0f}",
+                )
 
-            p.setPen(QColor(t.chart_thresh_lbl))
-            lbl_y = max(pad_t, ty - 14.0)
-            p.drawText(
-                QRectF(pad_l, lbl_y, plot_w - 2.0, 13.0),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{self._ft_threshold_ms:.0f} ms limit",
-            )
+            ty = y_bottom - (self._ft_threshold_ms / ft_scale_max) * plot_h
+            if pad_t <= ty <= y_bottom:
+                dash_pen = QPen(QColor(t.chart_thresh_line), 1.0, Qt.PenStyle.DashLine)
+                dash_pen.setDashPattern([4.0, 4.0])
+                p.setPen(dash_pen)
+                p.drawLine(QPointF(pad_l, ty), QPointF(w - pad_r, ty))
+
+                p.setPen(QColor(t.chart_thresh_lbl))
+                lbl_y = max(pad_t, ty - 14.0)
+                p.drawText(
+                    QRectF(pad_l, lbl_y, plot_w - 2.0, 13.0),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{self._ft_threshold_ms:.0f} ms limit",
+                )
 
         cpu_pts: List[QPointF] = []
         gpu_pts: List[QPointF] = []
@@ -724,19 +746,23 @@ class CozyTelemetryChart(QWidget):
                     y_ft = y_bottom - (min(ft_scale_max, ft) / ft_scale_max) * plot_h
                     ft_pts.append(QPointF(x, y_ft))
 
-        # True translucent vertical gradient area fill under primary active series
-        area_pts: Optional[List[QPointF]] = None
-        area_hex: Optional[str] = None
-        if len(ft_pts) >= 2:
-            area_pts, area_hex = ft_pts, t.accent_terracotta
-        elif len(gpu_pts) >= 2:
-            area_pts, area_hex = gpu_pts, t.accent_sage
-        elif len(cpu_pts) >= 2:
-            area_pts, area_hex = cpu_pts, t.accent_ochre
+        # Compute each Bezier path once and reuse for both area fill and stroke
+        cpu_path = self._smooth_path(cpu_pts) if len(cpu_pts) >= 2 else None
+        gpu_path = self._smooth_path(gpu_pts) if len(gpu_pts) >= 2 else None
+        ft_path = self._smooth_path(ft_pts) if len(ft_pts) >= 2 else None
 
-        if area_pts is not None and area_hex is not None:
-            curve = self._smooth_path(area_pts)
-            area = QPainterPath(curve)
+        area_pts: Optional[List[QPointF]] = None
+        area_curve: Optional[QPainterPath] = None
+        area_hex: Optional[str] = None
+        if ft_path is not None:
+            area_pts, area_curve, area_hex = ft_pts, ft_path, t.accent_terracotta
+        elif gpu_path is not None:
+            area_pts, area_curve, area_hex = gpu_pts, gpu_path, t.accent_sage
+        elif cpu_path is not None:
+            area_pts, area_curve, area_hex = cpu_pts, cpu_path, t.accent_ochre
+
+        if area_pts is not None and area_curve is not None and area_hex is not None:
+            area = QPainterPath(area_curve)
             area.lineTo(QPointF(area_pts[-1].x(), y_bottom))
             area.lineTo(QPointF(area_pts[0].x(), y_bottom))
             area.closeSubpath()
@@ -748,16 +774,16 @@ class CozyTelemetryChart(QWidget):
             p.fillPath(area, QBrush(grad))
 
         # Anti-aliased series curves
-        for pts, hex_col, width in (
-            (cpu_pts, t.accent_ochre, 1.7),
-            (gpu_pts, t.accent_sage, 1.7),
-            (ft_pts, t.accent_terracotta, 2.2),
+        for path, hex_col, width in (
+            (cpu_path, t.accent_ochre, 1.7),
+            (gpu_path, t.accent_sage, 1.7),
+            (ft_path, t.accent_terracotta, 2.2),
         ):
-            if len(pts) >= 2:
+            if path is not None:
                 pen = QPen(QColor(hex_col), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
                 p.setPen(pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawPath(self._smooth_path(pts))
+                p.drawPath(path)
 
         # Anti-aliased spike markers
         t_start = samples[0].timestamp

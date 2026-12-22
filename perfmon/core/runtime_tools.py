@@ -11,8 +11,11 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
+
+from .io_utils import atomic_write_text, log_exception
 
 
 def _runtime_root() -> Path:
@@ -32,6 +35,37 @@ def _exe_fingerprint() -> str:
         return f"{st.st_size}_{int(st.st_mtime)}"
     except Exception:
         return "dev"
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Copy `src` to `dst` via sibling temp file + os.replace to avoid partial binaries."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        shutil.copy2(src, tmp_path)
+        os.replace(str(tmp_path), str(dst))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _files_match(src: Path, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    s_st = src.stat()
+    d_st = dst.stat()
+    return s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime)
 
 
 def stage_bundled_file(rel_path: str) -> Optional[Path]:
@@ -55,12 +89,12 @@ def stage_bundled_file(rel_path: str) -> Optional[Path]:
             pass
 
     try:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        stamp_file.write_text(fp, encoding="utf-8")
+        _copy_file_atomic(src, dst)
+        atomic_write_text(stamp_file, fp, encoding="utf-8")
         return dst.resolve()
-    except Exception:
-        # If dst already exists and is locked by a running instance, reuse it!
+    except Exception as exc:
+        log_exception("stage_bundled_file", exc)
+        # If dst already exists and is locked by a running instance, reuse it
         return dst.resolve() if dst.is_file() else src.resolve()
 
 
@@ -84,6 +118,7 @@ def stage_bundled_dir(rel_dir: str, sentinel_file: str) -> Optional[Path]:
         except Exception:
             pass
 
+    had_error = False
     try:
         dst_dir.mkdir(parents=True, exist_ok=True)
         # Copy files individually so a locked DLL (e.g. RTSSHooks64.dll) doesn't abort the sync
@@ -98,11 +133,15 @@ def stage_bundled_dir(rel_dir: str, sentinel_file: str) -> Optional[Path]:
                 if fname.lower() == "librehardwaremonitor.config" and d_file.is_file():
                     continue
                 try:
-                    if not d_file.is_file() or d_file.stat().st_size != s_file.stat().st_size:
-                        shutil.copy2(s_file, d_file)
-                except Exception:
-                    pass
-        stamp_file.write_text(fp, encoding="utf-8")
-        return dst_dir.resolve()
-    except Exception:
+                    if not _files_match(s_file, d_file):
+                        _copy_file_atomic(s_file, d_file)
+                except Exception as exc:
+                    had_error = True
+                    log_exception(f"stage_bundled_dir({fname})", exc)
+        # Only persist stamp when every file synced cleanly so next launch retries failures
+        if not had_error:
+            atomic_write_text(stamp_file, fp, encoding="utf-8")
+        return dst_dir.resolve() if (dst_dir / sentinel_file).is_file() else src_dir.resolve()
+    except Exception as exc:
+        log_exception("stage_bundled_dir", exc)
         return dst_dir.resolve() if (dst_dir / sentinel_file).is_file() else src_dir.resolve()

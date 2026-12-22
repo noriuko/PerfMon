@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
+
+from .core.io_utils import atomic_write_text, log_warning
 
 
 @dataclass
@@ -59,6 +62,7 @@ class ExternalSourcesConfig:
     fps_source: str = "auto"                   # "auto" | "presentmon" | "rtss" | "none"
     target_process: Optional[str] = None       # Optional game exe name (e.g. "Cyberpunk2077.exe")
     cpu_clock_mode: str = "max"                # "max" (highest core) | "avg" (all-core average)
+    ignored_apps: List[str] = field(default_factory=list)  # Extra exe names ignored during auto FPS tracking
 
 
 @dataclass
@@ -92,6 +96,17 @@ class OverlayConfig:
 
 
 @dataclass
+class RecordingConfig:
+    """Default timed recording parameters and global start/stop hotkey."""
+
+    hotkey: str = "Ctrl+Alt+F10"              # Global hotkey to toggle recording ("" or "Off" to disable)
+    default_duration_sec: int = 60             # Default recording duration (5..3600s) used by hotkey & dialog
+    default_label: str = ""                    # Optional default config/run label applied on hotkey start
+    popup_on_hotkey_stop: bool = False         # Show summary dialog on hotkey stop (False avoids stealing game focus)
+    audio_alerts: bool = False                 # Play start/stop beep cues for hotkey recordings (off by default)
+
+
+@dataclass
 class UIConfig:
     """Base desktop application window settings (not always-on-top)."""
 
@@ -112,6 +127,7 @@ class AppConfig:
     thresholds: DetectionThresholds = field(default_factory=DetectionThresholds)
     sources: ExternalSourcesConfig = field(default_factory=ExternalSourcesConfig)
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
+    recording: RecordingConfig = field(default_factory=RecordingConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     log_dir: str = "logs"
     enable_hw_only_alerts: bool = True
@@ -122,26 +138,115 @@ class AppConfig:
             return cls()
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            log_warning("AppConfig.load", f"Failed to parse {path}: {exc}")
             return cls()
 
+        if not isinstance(raw, dict):
+            log_warning("AppConfig.load", f"Expected JSON object in {path}, got {type(raw).__name__}")
+            return cls()
+
+        def _coerce_value(default_val, incoming):
+            if default_val is None:
+                return incoming if (incoming is None or isinstance(incoming, str)) else None
+            if isinstance(default_val, bool):
+                return incoming if isinstance(incoming, bool) else default_val
+            if isinstance(default_val, int):
+                if isinstance(incoming, bool):
+                    return default_val
+                if isinstance(incoming, (int, float)) and math.isfinite(incoming):
+                    return int(incoming)
+                return default_val
+            if isinstance(default_val, float):
+                if isinstance(incoming, bool):
+                    return default_val
+                if isinstance(incoming, (int, float)) and math.isfinite(incoming):
+                    return float(incoming)
+                return default_val
+            if isinstance(default_val, str):
+                return incoming if isinstance(incoming, str) else default_val
+            if isinstance(default_val, list):
+                if isinstance(incoming, list):
+                    return [str(x).strip() for x in incoming if isinstance(x, str) and str(x).strip()]
+                return list(default_val)
+            return default_val
+
         def _merge(dc_cls, section_name: str):
+            defaults = dc_cls()
             data = raw.get(section_name, {})
             if not isinstance(data, dict):
-                return dc_cls()
-            valid = {k: v for k, v in data.items() if k in dc_cls.__dataclass_fields__}
-            return dc_cls(**valid)
+                return defaults
+            valid = {}
+            for k in dc_cls.__dataclass_fields__:
+                if k in data:
+                    valid[k] = _coerce_value(getattr(defaults, k), data[k])
+            try:
+                return dc_cls(**valid)
+            except (TypeError, ValueError) as exc:
+                log_warning("AppConfig.load", f"Invalid section '{section_name}': {exc}")
+                return defaults
+
+        polling = _merge(PollingConfig, "polling")
+        polling.fast_interval_ms = max(100, min(2000, polling.fast_interval_ms))
+        polling.slow_interval_ms = max(polling.fast_interval_ms, max(500, min(10000, polling.slow_interval_ms)))
+        polling.ring_buffer_seconds = max(5, min(60, polling.ring_buffer_seconds))
+
+        thresholds = _merge(DetectionThresholds, "thresholds")
+        thresholds.frame_time_spike_multiplier = max(1.1, thresholds.frame_time_spike_multiplier)
+        thresholds.frame_time_abs_min_ms = max(5.0, thresholds.frame_time_abs_min_ms)
+        thresholds.spike_cooldown_sec = max(0.1, thresholds.spike_cooldown_sec)
+        thresholds.hw_only_alert_cooldown_sec = max(0.5, thresholds.hw_only_alert_cooldown_sec)
+        thresholds.cpu_thermal_temp_c = max(40.0, min(125.0, thresholds.cpu_thermal_temp_c))
+        thresholds.cpu_clock_drop_pct = max(1.0, min(95.0, thresholds.cpu_clock_drop_pct))
+        thresholds.cpu_thermal_min_load_pct = max(0.0, min(100.0, thresholds.cpu_thermal_min_load_pct))
+        thresholds.gpu_thermal_temp_c = max(40.0, min(125.0, thresholds.gpu_thermal_temp_c))
+        thresholds.gpu_clock_drop_pct = max(1.0, min(95.0, thresholds.gpu_clock_drop_pct))
+        thresholds.gpu_thermal_min_load_pct = max(0.0, min(100.0, thresholds.gpu_thermal_min_load_pct))
+        thresholds.cpu_single_core_pct = max(10.0, min(100.0, thresholds.cpu_single_core_pct))
+        thresholds.ram_high_pct = max(10.0, min(100.0, thresholds.ram_high_pct))
+        thresholds.page_reads_spike_per_sec = max(0.0, thresholds.page_reads_spike_per_sec)
+        thresholds.page_reads_multiplier = max(1.1, thresholds.page_reads_multiplier)
+        thresholds.gpu_bottleneck_pct = max(50.0, min(100.0, thresholds.gpu_bottleneck_pct))
+        thresholds.gpu_starvation_prev_avg_pct = max(10.0, min(100.0, thresholds.gpu_starvation_prev_avg_pct))
+        thresholds.gpu_starvation_drop_pct = max(5.0, min(100.0, thresholds.gpu_starvation_drop_pct))
+
+        overlay = _merge(OverlayConfig, "overlay")
+        overlay.opacity = max(0.0, min(1.0, overlay.opacity))
+        if overlay.layout not in ("corner", "bar"):
+            overlay.layout = "corner"
+
+        recording = _merge(RecordingConfig, "recording")
+        recording.default_duration_sec = max(5, min(3600, recording.default_duration_sec))
+
+        sources = _merge(ExternalSourcesConfig, "sources")
+        if sources.fps_source not in ("auto", "presentmon", "rtss", "none"):
+            sources.fps_source = "auto"
+        if sources.cpu_clock_mode not in ("max", "avg"):
+            sources.cpu_clock_mode = "max"
+
+        ui = _merge(UIConfig, "ui")
+        ui.window_width = max(700, ui.window_width)
+        ui.window_height = max(520, ui.window_height)
+        if ui.run_mode not in ("live", "demo"):
+            ui.run_mode = "live"
+        if ui.theme not in ("light", "dark"):
+            ui.theme = "light"
+
+        raw_log_dir = raw.get("log_dir", "logs")
+        log_dir = raw_log_dir if isinstance(raw_log_dir, str) and raw_log_dir.strip() else "logs"
+        raw_hw = raw.get("enable_hw_only_alerts", True)
+        hw_alerts = raw_hw if isinstance(raw_hw, bool) else True
 
         return cls(
-            polling=_merge(PollingConfig, "polling"),
-            thresholds=_merge(DetectionThresholds, "thresholds"),
-            sources=_merge(ExternalSourcesConfig, "sources"),
-            overlay=_merge(OverlayConfig, "overlay"),
-            ui=_merge(UIConfig, "ui"),
-            log_dir=raw.get("log_dir", "logs"),
-            enable_hw_only_alerts=raw.get("enable_hw_only_alerts", True),
+            polling=polling,
+            thresholds=thresholds,
+            sources=sources,
+            overlay=overlay,
+            recording=recording,
+            ui=ui,
+            log_dir=log_dir,
+            enable_hw_only_alerts=hw_alerts,
         )
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        atomic_write_text(path, json.dumps(asdict(self), indent=2), encoding="utf-8")

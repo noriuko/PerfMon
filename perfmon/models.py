@@ -38,6 +38,10 @@ class FPSSnapshot:
     frame_time_ms: Optional[float] = None     # Mean frame time in window (ms)
     max_frame_time_ms: Optional[float] = None # Worst single frame in window (ms)
     sample_count: int = 0
+    raw_frame_times_ms: List[float] = field(default_factory=list)
+    cpu_busy_ms: Optional[float] = None
+    gpu_busy_ms: Optional[float] = None
+    dropped_frames: int = 0
 
 
 @dataclass
@@ -52,8 +56,8 @@ class TelemetrySample:
     cpu_max_core_idx: int = 0
     cpu_clock_mhz: Optional[float] = None
     cpu_max_clock_mhz: Optional[float] = None
-    cpu_per_core_clock_mhz: List[float] = field(default_factory=list)
-    cpu_per_core_temp_c: List[float] = field(default_factory=list)
+    cpu_per_core_clock_mhz: List[Optional[float]] = field(default_factory=list)
+    cpu_per_core_temp_c: List[Optional[float]] = field(default_factory=list)
     cpu_core_labels: List[str] = field(default_factory=list)
     cpu_temp_c: Optional[float] = None
     cpu_power_w: Optional[float] = None
@@ -78,6 +82,7 @@ class TelemetrySample:
 
     # Game FPS / Frame-time metrics
     fps: FPSSnapshot = field(default_factory=FPSSnapshot)
+    monotonic_ts: Optional[float] = None      # time.monotonic() seconds for NTP-safe deltas
 
 
 @dataclass

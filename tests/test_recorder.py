@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import queue
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLineEdit
 
-from perfmon.config import AppConfig
+from perfmon.config import AppConfig, RecordingConfig
 from perfmon.core.recorder import (
     MAX_RECORD_SECONDS,
     MIN_RECORD_SECONDS,
@@ -25,6 +29,16 @@ from perfmon.core.recorder import (
 from perfmon.core.runtime_tools import stage_bundled_dir, stage_bundled_file
 from perfmon.models import FPSSnapshot, Severity, SpikeCause, SpikeEvent, TelemetrySample
 from perfmon.ui.app import PerformanceMonitorApp
+from perfmon.ui.hotkey import (
+    MOD_ALT,
+    MOD_CONTROL,
+    MOD_NOREPEAT,
+    MOD_SHIFT,
+    WM_HOTKEY,
+    WM_QUIT,
+    GlobalHotkeyManager,
+    parse_hotkey_string,
+)
 
 
 def _sample(ts: float, fps: float, ft_ms: float, cpu: float, gpu: float, cpu_t: float, gpu_t: float, ram: float) -> TelemetrySample:
@@ -171,7 +185,8 @@ class TestSessionRecorder(unittest.TestCase):
                 QApplication.processEvents()
                 cmp_dlg.close()
 
-                # Switch to Full view and render a sample with per-core temps/clocks & wattage
+                # Switch to Full view and render a deterministic 4-core sample
+                app._drain_timer.stop()
                 app._switch_page("full")
                 app._render_full_view(_sample(1000.0, 120.0, 8.3, 45.0, 85.0, 68.0, 72.0, 58.0))
                 QApplication.processEvents()
@@ -272,6 +287,175 @@ class TestSessionRecorder(unittest.TestCase):
                 # Second call reuses already-staged directory without error
                 staged_again = stage_bundled_dir("tools/rtss", sentinel_file="RTSS.exe")
                 self.assertEqual(staged_again, staged_rtss_dir)
+
+    def test_parse_hotkey_string_and_win32_message_loop_thread(self) -> None:
+        self.assertEqual(parse_hotkey_string("ctrl+alt+f10"), (MOD_CONTROL | MOD_ALT, 0x79, "Ctrl+Alt+F10"))
+        self.assertEqual(parse_hotkey_string("ctrl+shift+f9"), (MOD_CONTROL | MOD_SHIFT, 0x78, "Ctrl+Shift+F9"))
+        self.assertEqual(parse_hotkey_string("alt+r"), (MOD_ALT, ord("R"), "Alt+R"))
+        self.assertEqual(parse_hotkey_string("F9"), (0, 0x78, "F9"))
+        self.assertIsNone(parse_hotkey_string("off"))
+        self.assertIsNone(parse_hotkey_string(""))
+
+        with self.assertRaises(ValueError):
+            parse_hotkey_string("R")
+        with self.assertRaises(ValueError):
+            parse_hotkey_string("Ctrl+BogusKey")
+
+        # Verify dedicated Win32 GetMessageW loop registers, dispatches WM_HOTKEY, and
+        # unblocks immediately when PostThreadMessageW(tid, WM_QUIT, 0, 0) is posted on exit.
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        fired = []
+        mgr = GlobalHotkeyManager(qt_app, lambda: fired.append(True))
+
+        msg_q: "queue.Queue[tuple[int, int]]" = queue.Queue()
+        calls: dict[str, object] = {
+            "reg_thread": None,
+            "unreg_thread": None,
+            "quit_posted": None,
+            "reg_args": None,
+        }
+
+        class _FakeUser32:
+            def PeekMessageW(self, *_args):
+                return 0
+
+            def RegisterHotKey(self, hwnd, hid, mods, vk):
+                calls["reg_thread"] = threading.get_ident()
+                calls["reg_args"] = (hwnd, hid, mods, vk)
+                return 1
+
+            def GetMessageW(self, lp_msg, _hwnd, _min_f, _max_f):
+                msg_id, wparam = msg_q.get()
+                struct_msg = lp_msg._obj
+                struct_msg.message = msg_id
+                struct_msg.wParam = wparam
+                if msg_id == WM_QUIT:
+                    return 0
+                return 1
+
+            def PostThreadMessageW(self, tid, msg_id, wparam, _lparam):
+                calls["quit_posted"] = (tid, msg_id)
+                msg_q.put((msg_id, wparam))
+                return 1
+
+            def UnregisterHotKey(self, _hwnd, _hid):
+                calls["unreg_thread"] = threading.get_ident()
+                return 1
+
+        class _FakeKernel32:
+            def GetCurrentThreadId(self):
+                return 42424
+
+        mgr._user32 = _FakeUser32()
+        mgr._kernel32 = _FakeKernel32()
+        try:
+            ok, msg = mgr.register("ctrl+alt+f10")
+            self.assertTrue(ok)
+            self.assertTrue(mgr.active)
+            self.assertEqual(mgr.registered_hotkey, "Ctrl+Alt+F10")
+            self.assertIn("Ctrl+Alt+F10", msg)
+            self.assertEqual(calls["reg_args"], (None, mgr._hotkey_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x79))
+            loop_thread = mgr._thread
+            self.assertIsNotNone(loop_thread)
+            self.assertTrue(loop_thread.is_alive())
+
+            # Inject synthetic WM_HOTKEY on the Win32 loop and verify queued delivery to main thread
+            msg_q.put((WM_HOTKEY, mgr._hotkey_id))
+            deadline = time.monotonic() + 1.5
+            while not fired and time.monotonic() < deadline:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            self.assertEqual(len(fired), 1)
+
+            # Unregister must post WM_QUIT, unblock GetMessageW, call UnregisterHotKey on same thread, and join
+            mgr.unregister()
+            self.assertEqual(calls["quit_posted"], (42424, WM_QUIT))
+            self.assertEqual(calls["reg_thread"], calls["unreg_thread"])
+            self.assertFalse(loop_thread.is_alive())
+            self.assertFalse(mgr.active)
+        finally:
+            mgr.unregister()
+
+    def test_recording_config_defaults_and_hotkey_trigger_in_app(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = AppConfig()
+            self.assertEqual(cfg.recording.hotkey, "Ctrl+Alt+F10")
+            cfg.recording = RecordingConfig(hotkey="Ctrl+Alt+F10", default_duration_sec=120, default_label="Init")
+            cfg.log_dir = str(Path(tmp) / "logs")
+            cfg.save(cfg_path)
+
+            reloaded = AppConfig.load(cfg_path)
+            self.assertEqual(reloaded.recording.hotkey, "Ctrl+Alt+F10")
+            self.assertEqual(reloaded.recording.default_duration_sec, 120)
+            self.assertEqual(reloaded.recording.default_label, "Init")
+
+            app = PerformanceMonitorApp(reloaded, cfg_path, demo_override=True)
+            try:
+                app.window.show()
+                QApplication.processEvents()
+
+                # Update Default Recording settings & hotkey in Settings -> Save
+                app._ed_rec_hotkey.setText("alt+f9")
+                app._ed_rec_default_label.setText("DLSS Perf")
+                app._ed_rec_default_dur.setText("45")
+                app._seg_rec_default_unit.setValue("sec", emit=False)
+                app._apply_and_save_settings()
+                QApplication.processEvents()
+
+                saved_cfg = AppConfig.load(cfg_path)
+                self.assertEqual(saved_cfg.recording.hotkey, "Alt+F9")
+                self.assertEqual(saved_cfg.recording.default_duration_sec, 45)
+                self.assertEqual(saved_cfg.recording.default_label, "DLSS Perf")
+                self.assertEqual(app._ed_rec_hotkey.text(), "Alt+F9")
+
+                # Verify Record dialog pre-fills the configured default label & duration
+                dlg = app._build_record_setup_dialog()
+                line_edits = [w.text() for w in dlg.findChildren(QLineEdit)]
+                self.assertIn("DLSS Perf", line_edits)
+                self.assertIn("45", line_edits)
+                dlg.close()
+
+                with mock.patch("perfmon.ui.app.play_recording_audio_cue") as mock_cue:
+                    # Audio alerts default to OFF -> no beep on hotkey start/stop
+                    self.assertFalse(app.config.recording.audio_alerts)
+                    app._on_record_hotkey_triggered()
+                    QApplication.processEvents()
+                    self.assertTrue(app._recorder.recording)
+                    self.assertEqual(app._recorder.target_duration_sec, 45.0)
+                    self.assertEqual(app._recorder.label, "DLSS Perf")
+                    mock_cue.assert_not_called()
+
+                    with app._record_lock:
+                        app._recorder.record(_sample(app._recorder.started_at + 1.0, 120.0, 8.3, 40.0, 80.0, 62.0, 65.0, 55.0))
+
+                    with mock.patch.object(app, "_show_recording_summary_dialog"):
+                        app._on_record_hotkey_triggered()
+                        QApplication.processEvents()
+                    self.assertFalse(app._recorder.recording)
+                    self.assertIsNotNone(app._last_record_summary)
+                    self.assertEqual(app._last_record_summary.label, "DLSS Perf")
+                    mock_cue.assert_not_called()
+
+                    # Enable Recording Audio Alerts in Settings -> cues play and persist
+                    app._sw_rec_audio_alerts.setCheckedSilent(True)
+                    app._apply_and_save_settings()
+                    self.assertTrue(AppConfig.load(cfg_path).recording.audio_alerts)
+
+                    app._on_record_hotkey_triggered()
+                    QApplication.processEvents()
+                    mock_cue.assert_called_with(started=True)
+
+                    with app._record_lock:
+                        app._recorder.record(_sample(app._recorder.started_at + 1.0, 120.0, 8.3, 40.0, 80.0, 62.0, 65.0, 55.0))
+
+                    with mock.patch.object(app, "_show_recording_summary_dialog"):
+                        app._on_record_hotkey_triggered()
+                        QApplication.processEvents()
+                    mock_cue.assert_called_with(started=False)
+            finally:
+                app.close()
+                QApplication.processEvents()
 
 
 if __name__ == "__main__":

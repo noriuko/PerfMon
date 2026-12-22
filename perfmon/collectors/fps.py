@@ -2,7 +2,8 @@
 
 Supports two zero-injection Windows sources:
   Option A: Intel PresentMon CLI (ETW-based, supports DX9/11/12, Vulkan, OpenGL).
-            Handles both PresentMon 1.x (MsBetweenPresents) and 2.x (FrameTime) CSV schemas.
+            Handles both PresentMon 1.x (MsBetweenPresents) and 2.x (FrameTime) CSV schemas,
+            plus optional CPUBusy / GPUBusy / Dropped columns.
   Option B: RivaTuner Statistics Server (RTSS) Shared Memory (RTSSSharedMemoryV2).
 """
 
@@ -20,10 +21,12 @@ import time
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Set, Tuple
 
+from ..core.io_utils import log_exception
 from ..core.runtime_tools import stage_bundled_file
 from ..models import FPSSnapshot
+from ._shm import FILE_MAP_READ, create_shm_kernel32, get_mapped_region_size
 
 
 # ---------------------------------------------------------------------------
@@ -53,16 +56,35 @@ def _slowest_tail_mean(sorted_vals: List[float], tail_fraction: float) -> float:
 
 
 class FrameTimeAccumulator:
-    """Thread-safe rolling accumulator for raw per-frame times (ms)."""
+    """Thread-safe rolling accumulator for raw per-frame times (ms) with per-process reset."""
 
     def __init__(self, window_seconds: float = 10.0, max_frames: int = 4000) -> None:
         self._lock = threading.Lock()
         self._window_seconds = window_seconds
         self._rolling: Deque[Tuple[float, float]] = deque(maxlen=max_frames)
         self._since_last_poll: Deque[float] = deque(maxlen=2000)
+        self._cpu_busy_recent: List[float] = []
+        self._gpu_busy_recent: List[float] = []
+        self._dropped_recent: int = 0
         self._last_process_name: Optional[str] = None
         self._last_pid: Optional[int] = None
         self._last_frame_ts: float = 0.0
+        # Cache 1%/0.1% low sort when rolling buffer is large
+        self._last_tail_calc_ts: float = 0.0
+        self._cached_mean_all: Optional[float] = None
+        self._cached_low_1pct_ft: Optional[float] = None
+        self._cached_low_0_1pct_ft: Optional[float] = None
+
+    def _reset_locked(self) -> None:
+        self._rolling.clear()
+        self._since_last_poll.clear()
+        self._cpu_busy_recent.clear()
+        self._gpu_busy_recent.clear()
+        self._dropped_recent = 0
+        self._last_tail_calc_ts = 0.0
+        self._cached_mean_all = None
+        self._cached_low_1pct_ft = None
+        self._cached_low_0_1pct_ft = None
 
     def add_frame(
         self,
@@ -70,49 +92,100 @@ class FrameTimeAccumulator:
         process_name: Optional[str] = None,
         pid: Optional[int] = None,
         ts: Optional[float] = None,
+        cpu_busy_ms: Optional[float] = None,
+        gpu_busy_ms: Optional[float] = None,
+        dropped: bool = False,
     ) -> None:
         if not (0.2 <= frame_time_ms <= 5000.0):
             return
-        now = ts if ts is not None else time.time()
+        now = ts if ts is not None else time.monotonic()
         with self._lock:
+            # Prevent blending frame times when switching games/apps
+            switched_pid = (pid is not None and self._last_pid is not None and pid != self._last_pid)
+            switched_name = (
+                pid is None
+                and process_name
+                and self._last_process_name
+                and process_name.lower() != self._last_process_name.lower()
+            )
+            if switched_pid or switched_name:
+                self._reset_locked()
+
             self._rolling.append((now, frame_time_ms))
             self._since_last_poll.append(frame_time_ms)
+            if cpu_busy_ms is not None and math.isfinite(cpu_busy_ms) and cpu_busy_ms >= 0.0:
+                if len(self._cpu_busy_recent) < 2000:
+                    self._cpu_busy_recent.append(cpu_busy_ms)
+            if gpu_busy_ms is not None and math.isfinite(gpu_busy_ms) and gpu_busy_ms >= 0.0:
+                if len(self._gpu_busy_recent) < 2000:
+                    self._gpu_busy_recent.append(gpu_busy_ms)
+            if dropped:
+                self._dropped_recent += 1
+
             if process_name:
                 self._last_process_name = process_name
             if pid is not None:
                 self._last_pid = pid
             self._last_frame_ts = now
 
-    def snapshot(self, source: str, stale_timeout_sec: float = 2.5) -> FPSSnapshot:
-        now = time.time()
-        cutoff = now - self._window_seconds
+    def snapshot(self, source: str, stale_timeout_sec: float = 2.5, now: Optional[float] = None) -> FPSSnapshot:
+        cur_now = now if now is not None else time.monotonic()
+        cutoff = cur_now - self._window_seconds
         with self._lock:
             while self._rolling and self._rolling[0][0] < cutoff:
                 self._rolling.popleft()
 
             recent = list(self._since_last_poll)
             self._since_last_poll.clear()
+            cpu_busys = self._cpu_busy_recent
+            gpu_busys = self._gpu_busy_recent
+            self._cpu_busy_recent = []
+            self._gpu_busy_recent = []
+            dropped_count = self._dropped_recent
+            self._dropped_recent = 0
 
-            if not self._rolling or (now - self._last_frame_ts) > stale_timeout_sec:
+            if not self._rolling or (cur_now - self._last_frame_ts) > stale_timeout_sec:
                 return FPSSnapshot(source=source)
 
-            all_fts = [ft for _, ft in self._rolling]
             proc = self._last_process_name
             pid = self._last_pid
+            need_tail_sort = (
+                self._cached_low_1pct_ft is None
+                or len(self._rolling) <= 200
+                or (cur_now - self._last_tail_calc_ts) >= 0.5
+            )
+            all_fts = [ft for _, ft in self._rolling] if need_tail_sort else None
+            cached_mean = self._cached_mean_all
+            cached_1pct = self._cached_low_1pct_ft
+            cached_0_1pct = self._cached_low_0_1pct_ft
 
-        sorted_fts = sorted(all_fts)
-        mean_all = sum(all_fts) / len(all_fts)
-        low_1pct_ft = _slowest_tail_mean(sorted_fts, 0.01)
-        low_0_1pct_ft = _slowest_tail_mean(sorted_fts, 0.001)
+        if all_fts is not None:
+            sorted_fts = sorted(all_fts)
+            mean_all = sum(all_fts) / len(all_fts)
+            low_1pct_ft = _slowest_tail_mean(sorted_fts, 0.01)
+            low_0_1pct_ft = _slowest_tail_mean(sorted_fts, 0.001)
+            with self._lock:
+                self._last_tail_calc_ts = cur_now
+                self._cached_mean_all = mean_all
+                self._cached_low_1pct_ft = low_1pct_ft
+                self._cached_low_0_1pct_ft = low_0_1pct_ft
+        else:
+            mean_all = cached_mean or 0.0
+            low_1pct_ft = cached_1pct or mean_all
+            low_0_1pct_ft = cached_0_1pct or mean_all
 
         if recent:
             window_mean = sum(recent) / len(recent)
-            window_max = max(recent)
+            window_max: Optional[float] = round(max(recent), 2)
             count = len(recent)
         else:
+            # No new frames completed in this poll window -> avoid repeating a stale spike as max_frame_time_ms
             window_mean = mean_all
-            window_max = all_fts[-1]
+            window_max = None
             count = 0
+
+        avg_cpu_busy = round(sum(cpu_busys) / len(cpu_busys), 2) if cpu_busys else None
+        avg_gpu_busy = round(sum(gpu_busys) / len(gpu_busys), 2) if gpu_busys else None
 
         return FPSSnapshot(
             source=source,
@@ -122,15 +195,39 @@ class FrameTimeAccumulator:
             fps_avg=round(1000.0 / mean_all, 1) if mean_all > 0 else None,
             fps_1pct_low=round(1000.0 / low_1pct_ft, 1) if low_1pct_ft > 0 else None,
             fps_0_1pct_low=round(1000.0 / low_0_1pct_ft, 1) if low_0_1pct_ft > 0 else None,
-            frame_time_ms=round(window_mean, 2),
-            max_frame_time_ms=round(window_max, 2),
+            frame_time_ms=round(window_mean, 2) if window_mean > 0 else None,
+            max_frame_time_ms=window_max,
             sample_count=count,
+            raw_frame_times_ms=recent,
+            cpu_busy_ms=avg_cpu_busy,
+            gpu_busy_ms=avg_gpu_busy,
+            dropped_frames=dropped_count,
         )
 
 
 # ---------------------------------------------------------------------------
 # Option A: Intel PresentMon CLI CSV Parser & Collector
 # ---------------------------------------------------------------------------
+
+def _split_csv_fast(line: str) -> List[str]:
+    """Fast-path CSV splitter avoiding csv.reader allocations on unquoted PresentMon rows."""
+    if '"' not in line:
+        return line.split(",")
+    return next(csv.reader([line]), [])
+
+
+def _opt_float_col(row: List[str], idx: Optional[int]) -> Optional[float]:
+    if idx is None or idx >= len(row):
+        return None
+    raw = row[idx].strip()
+    if not raw or raw == "NA":
+        return None
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
 
 class PresentMonCSVParser:
     """Parses PresentMon 1.x and 2.x CSV header and data rows."""
@@ -139,10 +236,13 @@ class PresentMonCSVParser:
         self.col_app: Optional[int] = None
         self.col_pid: Optional[int] = None
         self.col_ft: Optional[int] = None
+        self.col_cpu_busy: Optional[int] = None
+        self.col_gpu_busy: Optional[int] = None
+        self.col_dropped: Optional[int] = None
         self.ready = False
 
     def parse_header(self, line: str) -> bool:
-        row = next(csv.reader([line]), [])
+        row = _split_csv_fast(line)
         if not row:
             return False
         cols = {name.strip().lower(): idx for idx, name in enumerate(row)}
@@ -158,18 +258,25 @@ class PresentMonCSVParser:
         self.col_ft = ft_idx
         self.col_app = cols.get("application")
         self.col_pid = cols.get("processid")
+        self.col_cpu_busy = cols.get("cpubusy")
+        self.col_gpu_busy = cols.get("gpubusy") or cols.get("gputime")
+        self.col_dropped = cols.get("dropped")
         self.ready = True
         return True
 
-    def parse_row(self, line: str) -> Optional[Tuple[Optional[str], Optional[int], float]]:
+    def parse_row_ext(
+        self, line: str
+    ) -> Optional[Tuple[Optional[str], Optional[int], float, Optional[float], Optional[float], bool]]:
         if not self.ready or self.col_ft is None:
             return None
-        row = next(csv.reader([line]), [])
+        row = _split_csv_fast(line)
         if len(row) <= self.col_ft:
             return None
         try:
             ft_ms = float(row[self.col_ft])
         except ValueError:
+            return None
+        if not math.isfinite(ft_ms):
             return None
         app = row[self.col_app].strip() if (self.col_app is not None and self.col_app < len(row)) else None
         pid: Optional[int] = None
@@ -178,7 +285,19 @@ class PresentMonCSVParser:
                 pid = int(row[self.col_pid])
             except ValueError:
                 pid = None
-        return (app, pid, ft_ms)
+        cpu_busy = _opt_float_col(row, self.col_cpu_busy)
+        gpu_busy = _opt_float_col(row, self.col_gpu_busy)
+        dropped = False
+        if self.col_dropped is not None and self.col_dropped < len(row):
+            d_raw = row[self.col_dropped].strip().lower()
+            dropped = d_raw in ("1", "true")
+        return (app, pid, ft_ms, cpu_busy, gpu_busy, dropped)
+
+    def parse_row(self, line: str) -> Optional[Tuple[Optional[str], Optional[int], float]]:
+        ext = self.parse_row_ext(line)
+        if ext is None:
+            return None
+        return (ext[0], ext[1], ext[2])
 
 
 def discover_presentmon_exe(configured_path: Optional[str] = None) -> Optional[Path]:
@@ -228,16 +347,59 @@ def discover_presentmon_exe(configured_path: Optional[str] = None) -> Optional[P
 class PresentMonCollector:
     """Runs PresentMon.exe in headless stdout mode in a background reader thread."""
 
+    _IGNORED_APPS: Set[str] = {
+        "dwm.exe",
+        "explorer.exe",
+        "python.exe",
+        "pythonw.exe",
+        "perfmon.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "lockapp.exe",
+        "applicationframehost.exe",
+        "msedgewebview2.exe",
+        "antigravity.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "discord.exe",
+        "slack.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "spotify.exe",
+        "code.exe",
+        "devenv.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+        "powershell.exe",
+        "cmd.exe",
+        "notepad.exe",
+        "conhost.exe",
+    }
+
     def __init__(
         self,
         exe_path: Optional[str] = None,
         target_process: Optional[str] = None,
+        extra_ignored_apps: Optional[Iterable[str]] = None,
     ) -> None:
         self.exe_path = discover_presentmon_exe(exe_path)
         self.target_process = target_process
+        self._ignored_apps: Set[str] = set(self._IGNORED_APPS)
+        if extra_ignored_apps:
+            for item in extra_ignored_apps:
+                low = str(item).strip().lower()
+                if low:
+                    self._ignored_apps.add(low)
         self._acc = FrameTimeAccumulator()
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_lines: Deque[str] = deque(maxlen=32)
         self._stop_event = threading.Event()
         self.active = False
         self.detail = "PresentMon.exe not found"
@@ -264,32 +426,39 @@ class PresentMonCollector:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 creationflags=creation_flags,
             )
         except Exception as exc:
             self.detail = f"Failed to start PresentMon ({exc})"
+            log_exception("PresentMonCollector.start", exc)
             return False
 
+        self._stderr_lines.clear()
         self._stop_event.clear()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr_loop, name="PresentMonStderr", daemon=True
+        )
+        self._stderr_thread.start()
         self._thread = threading.Thread(target=self._reader_loop, name="PresentMonReader", daemon=True)
         self._thread.start()
         self.active = True
         self.detail = f"PresentMon ({self.exe_path.name})"
         return True
 
-    _IGNORED_APPS = {
-        "dwm.exe",
-        "explorer.exe",
-        "python.exe",
-        "pythonw.exe",
-        "searchhost.exe",
-        "shellexperiencehost.exe",
-        "startmenuexperiencehost.exe",
-        "textinputhost.exe",
-        "lockapp.exe",
-        "applicationframehost.exe",
-    }
+    def _drain_stderr_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            for raw_line in proc.stderr:
+                line = raw_line.strip()
+                if line:
+                    self._stderr_lines.append(line)
+        except Exception:
+            pass
 
     def _reader_loop(self) -> None:
         proc = self._proc
@@ -299,7 +468,8 @@ class PresentMonCollector:
         fg_pid_cache: Optional[int] = None
         last_fg_check = 0.0
         last_fg_frame_ts = 0.0
-        target_lower = self.target_process.lower() if self.target_process else None
+        target_lower = self.target_process.strip().lower() if self.target_process else None
+        target_exact = bool(target_lower and target_lower.endswith(".exe"))
 
         try:
             for raw_line in proc.stdout:
@@ -312,18 +482,23 @@ class PresentMonCollector:
                     parser.parse_header(line)
                     continue
 
-                parsed = parser.parse_row(line)
+                parsed = parser.parse_row_ext(line)
                 if parsed is None:
                     continue
-                app, pid, ft_ms = parsed
+                app, pid, ft_ms, cpu_busy, gpu_busy, dropped = parsed
                 app_low = app.lower() if app else ""
 
                 # Filter to target process, or smart foreground/active-game tracking
                 if target_lower:
-                    if not app_low or target_lower not in app_low:
+                    if not app_low:
+                        continue
+                    if target_exact:
+                        if app_low != target_lower:
+                            continue
+                    elif target_lower not in app_low:
                         continue
                 else:
-                    if app_low in self._IGNORED_APPS:
+                    if app_low in self._ignored_apps:
                         continue
                     now = time.monotonic()
                     if now - last_fg_check >= 0.5:
@@ -335,20 +510,23 @@ class PresentMonCollector:
                         elif (now - last_fg_frame_ts) < 2.0:
                             # Foreground window is actively presenting frames; ignore background apps
                             continue
-                        # Otherwise, foreground window is NOT presenting (e.g. user clicked PerfMon
+                        # Otherwise foreground window is NOT presenting (e.g. user clicked PerfMon
                         # on a second monitor while game runs borderless) -> allow active 3D app through
 
-                self._acc.add_frame(ft_ms, process_name=app, pid=pid)
-        except Exception:
-            pass
+                self._acc.add_frame(
+                    ft_ms,
+                    process_name=app,
+                    pid=pid,
+                    cpu_busy_ms=cpu_busy,
+                    gpu_busy_ms=gpu_busy,
+                    dropped=dropped,
+                )
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                log_exception("PresentMonCollector._reader_loop", exc)
         finally:
             if not self._stop_event.is_set():
-                err_text = ""
-                if proc.stderr:
-                    try:
-                        err_text = proc.stderr.read().strip()
-                    except Exception:
-                        err_text = ""
+                err_text = "\n".join(self._stderr_lines).strip()
                 low_err = err_text.lower()
                 if "access denied" in low_err or "administrative" in low_err or "performance log users" in low_err:
                     short_err = "Run as Administrator (ETW access denied)"
@@ -364,17 +542,25 @@ class PresentMonCollector:
 
     def close(self) -> None:
         self._stop_event.set()
-        if self._proc is not None:
-            proc = self._proc
-            self._proc = None
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
             try:
                 proc.terminate()
                 proc.wait(timeout=1.5)
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        if self._stderr_thread is not None and self._stderr_thread.is_alive():
+            self._stderr_thread.join(timeout=0.5)
+        self._thread = None
+        self._stderr_thread = None
+        if proc is not None:
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -389,7 +575,6 @@ class PresentMonCollector:
 # ---------------------------------------------------------------------------
 
 RTSS_SIGNATURE = 0x52545353  # 'RTSS'
-FILE_MAP_READ = 0x0004
 
 
 def parse_rtss_shared_memory_buffer(
@@ -407,11 +592,11 @@ def parse_rtss_shared_memory_buffer(
     sig, ver, entry_size, arr_offset, arr_size = struct.unpack_from("<5I", raw, 0)
     if sig != RTSS_SIGNATURE or ver < 0x00020000:
         return None
-    if entry_size < 284 or arr_size == 0 or arr_size > 2048:
+    if arr_offset < 36 or entry_size < 284 or arr_size == 0 or arr_size > 2048:
         return None
 
-    target_lower = target_process.lower() if target_process else None
-    best_candidate: Optional[Tuple[int, str, int, float, Optional[float]]] = None
+    target_lower = target_process.strip().lower() if target_process else None
+    best_candidate: Optional[Tuple[int, int, str, int, float, Optional[float]]] = None
 
     for idx in range(arr_size):
         base = arr_offset + idx * entry_size
@@ -430,9 +615,10 @@ def parse_rtss_shared_memory_buffer(
         if frame_time_us == 0 and frames == 0:
             continue
 
+        dt_ms = (time1 - time0) & 0xFFFFFFFF
         avg_fps: Optional[float] = None
-        if time1 > time0 and frames > 0:
-            avg_fps = (frames * 1000.0) / float(time1 - time0)
+        if 0 < dt_ms < 0x80000000 and frames > 0:
+            avg_fps = (frames * 1000.0) / float(dt_ms)
 
         ft_ms = frame_time_us / 1000.0 if frame_time_us > 0 else (1000.0 / avg_fps if avg_fps else 0.0)
         if not (0.2 <= ft_ms <= 5000.0):
@@ -441,20 +627,24 @@ def parse_rtss_shared_memory_buffer(
         if target_lower and target_lower not in exe_name.lower():
             continue
 
-        # Priority: exact foreground PID > most recent timestamp (time1)
+        # Priority: exact foreground PID > most recent timestamp (wrap-safe)
         priority = 1 if (preferred_pid and pid == preferred_pid) else 0
-        rank = priority * 10_000_000_000 + time1
-        if best_candidate is None or rank > best_candidate[0]:
-            best_candidate = (rank, exe_name, pid, ft_ms, avg_fps)
+        if best_candidate is None:
+            best_candidate = (priority, time1, exe_name, pid, ft_ms, avg_fps)
+        else:
+            b_pri, b_t1 = best_candidate[0], best_candidate[1]
+            newer = ((time1 - b_t1) & 0xFFFFFFFF) < 0x80000000 and time1 != b_t1
+            if priority > b_pri or (priority == b_pri and newer):
+                best_candidate = (priority, time1, exe_name, pid, ft_ms, avg_fps)
 
     if best_candidate is None:
         return None
-    _, exe_name, pid, ft_ms, avg_fps = best_candidate
+    _, _, exe_name, pid, ft_ms, avg_fps = best_candidate
     return (exe_name, pid, ft_ms, avg_fps)
 
 
 class RTSSCollector:
-    """Reads live FPS and frame times from RTSSSharedMemoryV2 via Win32 OpenFileMapping."""
+    """Reads live FPS and frame times from RTSSSharedMemoryV2 via a cached Win32 mapping."""
 
     def __init__(self, target_process: Optional[str] = None, sample_hz: float = 40.0) -> None:
         self.target_process = target_process
@@ -465,60 +655,141 @@ class RTSSCollector:
         self.active = False
         self.detail = "RTSSSharedMemoryV2 not detected"
         self._kernel32 = None
+        self._h_map = None
+        self._p_map: Optional[int] = None
+        self._map_size: int = 0
+        self._last_seen_by_pid: Dict[int, Tuple[int, int]] = {}
+        self._fg_pid_cache: Optional[int] = None
+        self._last_fg_check: float = 0.0
 
-    def _read_shared_memory_once(self) -> Optional[bytes]:
+    def _ensure_mapping(self) -> bool:
         if os.name != "nt":
+            return False
+        if self._kernel32 is None:
+            self._kernel32 = create_shm_kernel32()
+        k32 = self._kernel32
+        if k32 is None:
+            return False
+        if self._h_map and self._p_map:
+            return True
+
+        self._close_mapping()
+        h_map = k32.OpenFileMappingW(FILE_MAP_READ, False, "RTSSSharedMemoryV2")
+        if not h_map:
+            return False
+        p_map = k32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0)
+        if not p_map:
+            k32.CloseHandle(h_map)
+            return False
+        region_sz = get_mapped_region_size(k32, p_map)
+        if region_sz < 36:
+            k32.UnmapViewOfFile(p_map)
+            k32.CloseHandle(h_map)
+            return False
+        self._h_map = h_map
+        self._p_map = p_map
+        self._map_size = region_sz
+        return True
+
+    def _close_mapping(self) -> None:
+        k32 = self._kernel32
+        if k32 is not None:
+            if self._p_map:
+                try:
+                    k32.UnmapViewOfFile(self._p_map)
+                except Exception:
+                    pass
+            if self._h_map:
+                try:
+                    k32.CloseHandle(self._h_map)
+                except Exception:
+                    pass
+        self._p_map = None
+        self._h_map = None
+        self._map_size = 0
+
+    def _read_active_app_in_place(
+        self, preferred_pid: Optional[int]
+    ) -> Optional[Tuple[str, int, float, int, int]]:
+        """Read active app entry directly from cached mapped view without copying MBs of SHM."""
+        if not self._ensure_mapping() or not self._p_map:
             return None
         try:
-            if self._kernel32 is None:
-                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                k32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-                k32.OpenFileMappingW.restype = wintypes.HANDLE
-                k32.MapViewOfFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
-                k32.MapViewOfFile.restype = ctypes.c_void_p
-                k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
-                k32.UnmapViewOfFile.restype = wintypes.BOOL
-                k32.CloseHandle.argtypes = [wintypes.HANDLE]
-                k32.CloseHandle.restype = wintypes.BOOL
-                self._kernel32 = k32
-
-            h_map = self._kernel32.OpenFileMappingW(FILE_MAP_READ, False, "RTSSSharedMemoryV2")
-            if not h_map:
+            p_map = self._p_map
+            map_sz = self._map_size
+            hdr = ctypes.string_at(p_map, 36)
+            sig, ver, entry_size, arr_offset, arr_size = struct.unpack_from("<5I", hdr, 0)
+            if sig != RTSS_SIGNATURE or ver < 0x00020000:
+                self._close_mapping()
                 return None
-            try:
-                # Map header first to learn exact total size
-                p_hdr = self._kernel32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 36)
-                if not p_hdr:
-                    return None
-                try:
-                    hdr = ctypes.string_at(p_hdr, 36)
-                finally:
-                    self._kernel32.UnmapViewOfFile(p_hdr)
+            if arr_offset < 36 or entry_size < 284 or arr_size == 0 or arr_size > 2048:
+                return None
 
-                sig, ver, entry_size, arr_offset, arr_size = struct.unpack_from("<5I", hdr, 0)
-                if sig != RTSS_SIGNATURE or ver < 0x00020000:
-                    return None
-                total_bytes = min(arr_offset + entry_size * arr_size, 8 * 1024 * 1024)
-                p_all = self._kernel32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, total_bytes)
-                if not p_all:
-                    return None
-                try:
-                    return ctypes.string_at(p_all, total_bytes)
-                finally:
-                    self._kernel32.UnmapViewOfFile(p_all)
-            finally:
-                self._kernel32.CloseHandle(h_map)
-        except Exception:
+            target_lower = self.target_process.strip().lower() if self.target_process else None
+            best: Optional[Tuple[int, int, str, int, float, int, int]] = None
+
+            for idx in range(arr_size):
+                off = arr_offset + idx * entry_size
+                if off + 284 > map_sz:
+                    break
+                base = p_map + off
+                pid = ctypes.c_uint32.from_address(base).value
+                if pid == 0:
+                    continue
+                _flags, time0, time1, frames, frame_time_us = struct.unpack_from(
+                    "<5I", ctypes.string_at(base + 264, 20), 0
+                )
+                if frame_time_us == 0 and frames == 0:
+                    continue
+                dt_ms = (time1 - time0) & 0xFFFFFFFF
+                avg_fps = (frames * 1000.0) / float(dt_ms) if (0 < dt_ms < 0x80000000 and frames > 0) else None
+                ft_ms = frame_time_us / 1000.0 if frame_time_us > 0 else (1000.0 / avg_fps if avg_fps else 0.0)
+                if not (0.2 <= ft_ms <= 5000.0):
+                    continue
+
+                raw_name = ctypes.string_at(base + 4, 260).split(b"\x00", 1)[0]
+                full_name = raw_name.decode("mbcs", errors="ignore") if os.name == "nt" else raw_name.decode("utf-8", errors="ignore")
+                exe_name = os.path.basename(full_name) if full_name else f"PID {pid}"
+                if target_lower and target_lower not in exe_name.lower():
+                    continue
+
+                priority = 1 if (preferred_pid and pid == preferred_pid) else 0
+                if best is None:
+                    best = (priority, time1, exe_name, pid, ft_ms, time1, frames)
+                else:
+                    b_pri, b_t1 = best[0], best[1]
+                    newer = ((time1 - b_t1) & 0xFFFFFFFF) < 0x80000000 and time1 != b_t1
+                    if priority > b_pri or (priority == b_pri and newer):
+                        best = (priority, time1, exe_name, pid, ft_ms, time1, frames)
+
+            if best is None:
+                return None
+            _, _, exe_name, pid, ft_ms, time1, frames = best
+            return (exe_name, pid, ft_ms, time1, frames)
+        except Exception as exc:
+            log_exception("RTSSCollector._read_active_app_in_place", exc)
+            self._close_mapping()
             return None
 
     def probe(self) -> bool:
-        return self._read_shared_memory_once() is not None
+        if not self._ensure_mapping() or not self._p_map:
+            return False
+        try:
+            sig, ver = struct.unpack_from("<2I", ctypes.string_at(self._p_map, 8), 0)
+            ok = (sig == RTSS_SIGNATURE and ver >= 0x00020000)
+            if not ok:
+                self._close_mapping()
+            return ok
+        except Exception:
+            self._close_mapping()
+            return False
 
     def start(self) -> bool:
         if not self.probe():
             self.detail = "RTSS not running (RTSSSharedMemoryV2 unavailable)"
             return False
         self._stop_event.clear()
+        self._last_seen_by_pid.clear()
         self._thread = threading.Thread(target=self._poll_loop, name="RTSSReader", daemon=True)
         self._thread.start()
         self.active = True
@@ -527,15 +798,23 @@ class RTSSCollector:
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
-            raw = self._read_shared_memory_once()
-            if raw is not None:
-                fg_pid = get_foreground_pid()
-                parsed = parse_rtss_shared_memory_buffer(
-                    raw, preferred_pid=fg_pid, target_process=self.target_process
-                )
-                if parsed is not None:
-                    exe_name, pid, ft_ms, _avg_fps = parsed
-                    self._acc.add_frame(ft_ms, process_name=exe_name, pid=pid)
+            now = time.monotonic()
+            if now - self._last_fg_check >= 0.25:
+                self._fg_pid_cache = get_foreground_pid()
+                self._last_fg_check = now
+
+            parsed = self._read_active_app_in_place(preferred_pid=self._fg_pid_cache)
+            if parsed is not None:
+                exe_name, pid, ft_ms, time1, frames = parsed
+                # Deduplicate: only add a frame sample when RTSS actually advances time1/frames
+                prev = self._last_seen_by_pid.get(pid)
+                marker = (time1, frames)
+                if prev != marker:
+                    self._last_seen_by_pid[pid] = marker
+                    if len(self._last_seen_by_pid) > 64:
+                        self._last_seen_by_pid.clear()
+                        self._last_seen_by_pid[pid] = marker
+                    self._acc.add_frame(ft_ms, process_name=exe_name, pid=pid, ts=now)
             self._stop_event.wait(self._sample_interval)
 
     def snapshot(self) -> FPSSnapshot:
@@ -543,6 +822,10 @@ class RTSSCollector:
 
     def close(self) -> None:
         self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        self._close_mapping()
         self.active = False
 
 
@@ -558,10 +841,12 @@ class FPSCollectorManager:
         preferred_source: str = "auto",
         presentmon_path: Optional[str] = None,
         target_process: Optional[str] = None,
+        extra_ignored_apps: Optional[Iterable[str]] = None,
     ) -> None:
         self._preferred = preferred_source.lower()
         self._presentmon_path = presentmon_path
         self._target_process = target_process
+        self._extra_ignored_apps = list(extra_ignored_apps) if extra_ignored_apps else []
         self._pm: Optional[PresentMonCollector] = None
         self._rtss: Optional[RTSSCollector] = None
         self.backend = "None"
@@ -576,7 +861,11 @@ class FPSCollectorManager:
             return
 
         if self._preferred in ("auto", "presentmon"):
-            pm = PresentMonCollector(self._presentmon_path, self._target_process)
+            pm = PresentMonCollector(
+                self._presentmon_path,
+                self._target_process,
+                extra_ignored_apps=self._extra_ignored_apps,
+            )
             if pm.start():
                 self._pm = pm
                 self.backend = "PresentMon"

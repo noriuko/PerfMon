@@ -13,13 +13,13 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 from ..config import DetectionThresholds, OverlayConfig
 from ..models import Severity, SpikeCause, SpikeEvent, TelemetrySample
 from .dpi import configure_overlay_win32_style
-from .tokens import DARK_THEME, make_qfont, pick_font
+from .tokens import DARK_THEME, make_qfont, resolve_ui_fonts
 
 
 # In-game overlay uses Cozy Dark espresso surfaces for high legibility over games
@@ -49,6 +49,33 @@ _SHORT_CAUSE = {
     SpikeCause.GPU_BOTTLENECK: "GPU LIMIT",
     SpikeCause.UNCLASSIFIED_STUTTER: "STUTTER",
 }
+
+
+def clamp_to_visible_screens(x: int, y: int, w: int, h: int, margin: int = 8) -> Tuple[int, int]:
+    """Clamp top-left window coordinates onto the closest available monitor."""
+    screens = QApplication.screens()
+    if not screens:
+        return x, y
+    target_cx = x + w // 2
+    target_cy = y + h // 2
+    best_avail = screens[0].availableGeometry()
+    best_dist = float("inf")
+    for scr in screens:
+        avail = scr.availableGeometry()
+        if avail.contains(target_cx, target_cy):
+            best_avail = avail
+            break
+        dx = max(avail.left() - target_cx, 0, target_cx - avail.right())
+        dy = max(avail.top() - target_cy, 0, target_cy - avail.bottom())
+        dist = dx * dx + dy * dy
+        if dist < best_dist:
+            best_dist = dist
+            best_avail = avail
+    max_x = max(best_avail.left(), best_avail.right() - w - margin)
+    max_y = max(best_avail.top(), best_avail.bottom() - h - margin)
+    cx = max(best_avail.left() + margin, min(max_x, x))
+    cy = max(best_avail.top() + margin, min(max_y, y))
+    return cx, cy
 
 
 def _config_layout_signature(cfg: OverlayConfig) -> Tuple:
@@ -164,14 +191,22 @@ class InGameOverlayWindow:
         self._status_left: Tuple[str, str] = ("● Smooth", COLOR_SAGE)
         self._status_right: Tuple[str, str] = ("", FG_DIM)
         self._border_color: str = BORDER_IDLE
+        self._last_click_through: Optional[bool] = None
+        self._last_paint_state: Optional[Tuple] = None
+        self._spike_bar_x: float = 0.0
 
-        f_mono = pick_font(["Cascadia Mono", "Consolas"], fallback="Consolas")
-        f_sans = pick_font(["Inter", "DM Sans", "Segoe UI Variable Text", "Segoe UI"], fallback="Segoe UI")
+        _f_disp, f_sans, f_mono = resolve_ui_fonts()
         self._font_val = make_qfont(f_mono, 11, bold=True, tabular=True)
         self._font_sub = make_qfont(f_mono, 10, tabular=True)
         self._font_lbl = make_qfont(f_sans, 9, bold=True)
         self._font_tag = make_qfont(f_sans, 8, bold=True)
         self._font_sep = make_qfont(f_sans, 10)
+        self._fm_val = QFontMetrics(self._font_val)
+        self._fm_sub = QFontMetrics(self._font_sub)
+        self._fm_lbl = QFontMetrics(self._font_lbl)
+        self._fm_tag = QFontMetrics(self._font_tag)
+        self._shadow_pen_color = QColor(18, 15, 13, 210)
+        self._shadow_dot_color = QColor(18, 15, 13, 190)
 
     @property
     def is_visible(self) -> bool:
@@ -194,7 +229,9 @@ class InGameOverlayWindow:
 
         self._recompute_layout()
         self._win.setFixedSize(self._logical_w, self._logical_h)
-        self._win.move(self._cfg.x, self._cfg.y)
+        cx, cy = clamp_to_visible_screens(self._cfg.x, self._cfg.y, self._logical_w, self._logical_h)
+        self._cfg.x, self._cfg.y = cx, cy
+        self._win.move(cx, cy)
         # Keep window opacity at 1.0 so text/data stays 100% crisp; opacity controls background alpha
         self._win.setWindowOpacity(1.0)
         self._win.show()
@@ -204,6 +241,8 @@ class InGameOverlayWindow:
             click_through=self._cfg.click_through,
             no_activate=True,
         )
+        self._last_click_through = self._cfg.click_through
+        self._last_paint_state = None
         if self._last_sample is not None:
             self.update_sample(self._last_sample)
         else:
@@ -224,6 +263,8 @@ class InGameOverlayWindow:
                 pass
         self._win = None
         self._rendered_sig = None
+        self._last_click_through = None
+        self._last_paint_state = None
 
     def apply_config(self, overlay_cfg: OverlayConfig, thresholds: DetectionThresholds) -> None:
         self._cfg = overlay_cfg
@@ -232,6 +273,10 @@ class InGameOverlayWindow:
         if not overlay_cfg.enabled:
             self.hide()
             return
+
+        if not overlay_cfg.show_spikes:
+            self._active_event = None
+            self._border_color = BORDER_IDLE
 
         if not self.is_visible:
             self.show()
@@ -244,20 +289,31 @@ class InGameOverlayWindow:
             self._win.setFixedSize(self._logical_w, self._logical_h)
         self._win.move(overlay_cfg.x, overlay_cfg.y)
 
-        configure_overlay_win32_style(
-            self._win,
-            click_through=overlay_cfg.click_through,
-            no_activate=True,
-        )
+        # Only invoke Win32 SetWindowLongW/SWP_FRAMECHANGED when click-through actually changed
+        if self._last_click_through != overlay_cfg.click_through:
+            configure_overlay_win32_style(
+                self._win,
+                click_through=overlay_cfg.click_through,
+                no_activate=True,
+            )
+            self._last_click_through = overlay_cfg.click_through
+
+        self._last_paint_state = None
         if self._last_sample is not None:
             self.update_sample(self._last_sample)
         else:
             self._win.update()
 
     def snap_to_corner(self, corner: str) -> None:
-        """Snap overlay to 'top-left', 'top-right', 'bottom-left', or 'bottom-right'."""
+        """Snap overlay to a corner on whichever monitor currently hosts it (or parent window)."""
         self._recompute_layout()
-        screen = QApplication.primaryScreen()
+        screen = None
+        if self._win is not None and self._win.screen() is not None:
+            screen = self._win.screen()
+        elif self._parent is not None and self._parent.screen() is not None:
+            screen = self._parent.screen()
+        if screen is None:
+            screen = QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
             left, top, sw, sh = avail.left(), avail.top(), avail.width(), avail.height()
@@ -291,51 +347,54 @@ class InGameOverlayWindow:
     def _active_groups(self) -> List[_GroupSpec]:
         cfg = self._cfg
         groups: List[_GroupSpec] = []
+        vw_b = lambda sample_txt, floor: max(floor, self._fm_val.horizontalAdvance(sample_txt) + 2)
+        vw_s = lambda sample_txt, floor: max(floor, self._fm_sub.horizontalAdvance(sample_txt) + 2)
+        tw = lambda tag_txt, floor: max(floor, self._fm_tag.horizontalAdvance(tag_txt) + 3)
 
         fps_slots: List[_SlotSpec] = []
         if cfg.show_fps:
-            fps_slots.append(_SlotSpec("fps", "", 0, 28, bold=True))
+            fps_slots.append(_SlotSpec("fps", "", 0, vw_b("9999", 28), bold=True))
         if cfg.show_fps_avg:
-            fps_slots.append(_SlotSpec("fps_avg", "AVG", 23, 24, bold=False))
+            fps_slots.append(_SlotSpec("fps_avg", "AVG", tw("AVG", 23), vw_s("9999", 24), bold=False))
         if cfg.show_fps_1pct:
-            fps_slots.append(_SlotSpec("fps_1pct", "1%", 17, 24, bold=False))
+            fps_slots.append(_SlotSpec("fps_1pct", "1%", tw("1%", 17), vw_s("9999", 24), bold=False))
         if cfg.show_frame_time:
-            fps_slots.append(_SlotSpec("ft", "", 0, 42, bold=False))
+            fps_slots.append(_SlotSpec("ft", "", 0, vw_s("999.9ms", 42), bold=False))
         if fps_slots:
             groups.append(_GroupSpec("fps", "FPS", COLOR_TERRACOTTA, fps_slots))
 
         cpu_slots: List[_SlotSpec] = []
         if cfg.show_cpu_load:
-            cpu_slots.append(_SlotSpec("cpu_load", "", 0, 30, bold=True))
+            cpu_slots.append(_SlotSpec("cpu_load", "", 0, vw_b("100%", 30), bold=True))
         if cfg.show_cpu_clock:
-            cpu_slots.append(_SlotSpec("cpu_clock", "", 0, 38, bold=False))
+            cpu_slots.append(_SlotSpec("cpu_clock", "", 0, vw_s("5.99G", 38), bold=False))
         if cfg.show_cpu_temp:
-            cpu_slots.append(_SlotSpec("cpu_temp", "", 0, 34, bold=False))
+            cpu_slots.append(_SlotSpec("cpu_temp", "", 0, vw_s("100°C", 34), bold=False))
         if cfg.show_cpu_power:
-            cpu_slots.append(_SlotSpec("cpu_power", "", 0, 34, bold=False))
+            cpu_slots.append(_SlotSpec("cpu_power", "", 0, vw_s("299W", 34), bold=False))
         if cpu_slots:
             groups.append(_GroupSpec("cpu", "CPU", COLOR_OCHRE, cpu_slots))
 
         gpu_slots: List[_SlotSpec] = []
         if cfg.show_gpu_load:
-            gpu_slots.append(_SlotSpec("gpu_load", "", 0, 30, bold=True))
+            gpu_slots.append(_SlotSpec("gpu_load", "", 0, vw_b("100%", 30), bold=True))
         if cfg.show_gpu_clock:
-            gpu_slots.append(_SlotSpec("gpu_clock", "", 0, 40, bold=False))
+            gpu_slots.append(_SlotSpec("gpu_clock", "", 0, vw_s("3500M", 40), bold=False))
         if cfg.show_gpu_temp:
-            gpu_slots.append(_SlotSpec("gpu_temp", "", 0, 34, bold=False))
+            gpu_slots.append(_SlotSpec("gpu_temp", "", 0, vw_s("100°C", 34), bold=False))
         if cfg.show_gpu_power:
-            gpu_slots.append(_SlotSpec("gpu_power", "", 0, 36, bold=False))
+            gpu_slots.append(_SlotSpec("gpu_power", "", 0, vw_s("600W", 36), bold=False))
         if gpu_slots:
             groups.append(_GroupSpec("gpu", "GPU", COLOR_SAGE, gpu_slots))
 
         if cfg.show_ram:
-            ram_slots = [_SlotSpec("ram_pct", "", 0, 30, bold=True)]
+            ram_slots = [_SlotSpec("ram_pct", "", 0, vw_b("100%", 30), bold=True)]
             if cfg.layout != "bar":
-                ram_slots.append(_SlotSpec("ram_gb", "", 0, 38, bold=False))
+                ram_slots.append(_SlotSpec("ram_gb", "", 0, vw_s("128.0G", 38), bold=False))
             groups.append(_GroupSpec("ram", "RAM", FG_SUB, ram_slots))
 
         if not groups and not cfg.show_spikes:
-            groups.append(_GroupSpec("fps", "FPS", COLOR_TERRACOTTA, [_SlotSpec("fps", "", 0, 28, bold=True)]))
+            groups.append(_GroupSpec("fps", "FPS", COLOR_TERRACOTTA, [_SlotSpec("fps", "", 0, vw_b("9999", 28), bold=True)]))
 
         return groups
 
@@ -361,7 +420,7 @@ class InGameOverlayWindow:
             pad_x = 10
             grp_lbl_w = 28
             grp_div_w = 18
-            spike_slot_w = 96
+            spike_slot_w = max(124, self._fm_lbl.horizontalAdvance("▲ GPU THERMAL 999ms") + 6)
 
             total_w = pad_x * 2
             for idx, grp in enumerate(self._groups):
@@ -371,7 +430,10 @@ class InGameOverlayWindow:
             if cfg.show_spikes:
                 if self._groups:
                     total_w += grp_div_w
+                self._spike_bar_x = float(total_w)
                 total_w += spike_slot_w
+            else:
+                self._spike_bar_x = float(total_w)
 
             self._logical_w = max(96, total_w)
             self._logical_h = 26
@@ -401,7 +463,7 @@ class InGameOverlayWindow:
         shadow: bool,
     ) -> None:
         if shadow:
-            p.setPen(QColor(18, 15, 13, 210))
+            p.setPen(self._shadow_pen_color)
             p.drawText(rect.translated(1.0, 1.0), flags, text)
         p.setPen(QColor(color_hex))
         p.drawText(rect, flags, text)
@@ -469,11 +531,14 @@ class InGameOverlayWindow:
                     div_col.setAlpha(max(95, bg_alpha))
                     p.setPen(QPen(div_col, 1.0))
                     p.drawLine(QPointF(div_x, 6.0), QPointF(div_x, h - 6.0))
+                    spike_left = x + grp_div_w
+                else:
+                    spike_left = pad_x
                 txt, col = self._status_left
                 p.setFont(self._font_lbl)
                 self._draw_text(
                     p,
-                    QRectF(0.0, 0.0, w - pad_x, h),
+                    QRectF(spike_left, 0.0, max(1.0, w - pad_x - spike_left), h),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                     txt,
                     col,
@@ -524,7 +589,7 @@ class InGameOverlayWindow:
                 # Crisp anti-aliased earthy accent dot (with subtle shadow when transparent)
                 p.setPen(Qt.PenStyle.NoPen)
                 if use_text_shadow:
-                    p.setBrush(QColor(18, 15, 13, 190))
+                    p.setBrush(self._shadow_dot_color)
                     p.drawEllipse(QPointF(pad_x + 3.5, cy + 1.0), 2.6, 2.6)
                 p.setBrush(QColor(grp.accent))
                 p.drawEllipse(QPointF(pad_x + 2.5, cy), 2.6, 2.6)
@@ -604,7 +669,7 @@ class InGameOverlayWindow:
 
         t = self._thresholds
 
-        if self._active_event is not None and (time.time() - self._active_event_ts) > 5.0:
+        if self._active_event is not None and (time.monotonic() - self._active_event_ts) > 5.0:
             self._active_event = None
             self._border_color = BORDER_IDLE
 
@@ -659,19 +724,29 @@ class InGameOverlayWindow:
         if self._cfg.show_spikes:
             self._update_status_text()
 
-        self._win.update()
+        # Skip layered-window repaint when no displayed value, status, or border changed
+        paint_state = (
+            tuple(vals.get(sl.key) for grp in self._groups for sl in grp.slots),
+            self._status_left if self._cfg.show_spikes else None,
+            self._status_right if self._cfg.show_spikes else None,
+            self._border_color,
+        )
+        if paint_state != self._last_paint_state:
+            self._last_paint_state = paint_state
+            self._win.update()
 
     def notify_spike(self, event: SpikeEvent) -> None:
         if not self._cfg.show_spikes:
             return
         self._active_event = event
-        self._active_event_ts = time.time()
+        self._active_event_ts = time.monotonic()
         if not self.is_visible or self._win is None:
             return
         self._border_color = COLOR_CLAY if event.severity == Severity.CRITICAL else (
             COLOR_OCHRE if event.severity == Severity.WARNING else COLOR_TERRACOTTA
         )
         self._update_status_text()
+        self._last_paint_state = None
         self._win.update()
 
     def _update_status_text(self) -> None:
