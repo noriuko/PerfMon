@@ -52,6 +52,7 @@ class WindowsPDHCollector:
         self._query = ctypes.c_void_p()
         self._counters: Dict[str, ctypes.c_void_p] = {}
         self._wildcard_counters: Dict[str, ctypes.c_void_p] = {}
+        self._cached_base_mhz: Optional[float] = None
         self.active = False
         self.detail = "Not initialized"
         self._include_gpu_fallback = include_gpu_fallback
@@ -95,6 +96,9 @@ class WindowsPDHCollector:
         pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
         pdh.PdhCloseQuery.restype = ctypes.c_long
 
+        pdh.PdhRemoveCounter.argtypes = [ctypes.c_void_p]
+        pdh.PdhRemoveCounter.restype = ctypes.c_long
+
         status = pdh.PdhOpenQueryW(None, None, ctypes.byref(self._query))
         if status != ERROR_SUCCESS:
             self.detail = f"PdhOpenQueryW failed (0x{status & 0xFFFFFFFF:08X})"
@@ -105,7 +109,6 @@ class WindowsPDHCollector:
 
         single_paths = {
             "page_reads": r"\Memory\Page Reads/sec",
-            "pages_input": r"\Memory\Pages Input/sec",
             "cpu_base_mhz": r"\Processor Information(_Total)\Processor Frequency",
             "cpu_perf_pct": r"\Processor Information(_Total)\% Processor Performance",
         }
@@ -191,7 +194,21 @@ class WindowsPDHCollector:
                 total += max(0.0, float(item.FmtValue.doubleValue))
         return min(100.0, total) if clamp_100 else total
 
-    def collect(self) -> PDHMetrics:
+    def disable_gpu_fallback(self) -> None:
+        """Remove the expensive wildcard GPU 3D counter once NVML/LHM takes over."""
+        handle = self._wildcard_counters.pop("gpu_3d", None)
+        self.gpu_3d_counter_registered = False
+        if handle and self._pdh:
+            try:
+                self._pdh.PdhRemoveCounter(handle)
+            except Exception:
+                pass
+
+    def collect(
+        self,
+        collect_cpu_clock: bool = True,
+        collect_gpu_fallback: bool = True,
+    ) -> PDHMetrics:
         metrics = PDHMetrics()
         if not self.active or not self._pdh:
             return metrics
@@ -204,16 +221,24 @@ class WindowsPDHCollector:
         if pr is not None and pr >= 0.0:
             metrics.page_reads_per_sec = pr
 
-        pi = self._read_double("pages_input")
-        if pi is not None and pi >= 0.0:
-            metrics.pages_input_per_sec = pi
+        if collect_cpu_clock:
+            base_mhz = self._cached_base_mhz
+            if base_mhz is None and "cpu_base_mhz" in self._counters:
+                read_base = self._read_double("cpu_base_mhz")
+                if read_base and read_base > 0:
+                    self._cached_base_mhz = read_base
+                    base_mhz = read_base
+                    handle = self._counters.pop("cpu_base_mhz", None)
+                    if handle:
+                        try:
+                            self._pdh.PdhRemoveCounter(handle)
+                        except Exception:
+                            pass
+            perf_pct = self._read_double("cpu_perf_pct", PDH_FMT_DOUBLE | PDH_FMT_NOCAP100)
+            if base_mhz and perf_pct and base_mhz > 0:
+                metrics.effective_cpu_mhz = base_mhz * (perf_pct / 100.0)
 
-        base_mhz = self._read_double("cpu_base_mhz")
-        perf_pct = self._read_double("cpu_perf_pct", PDH_FMT_DOUBLE | PDH_FMT_NOCAP100)
-        if base_mhz and perf_pct and base_mhz > 0:
-            metrics.effective_cpu_mhz = base_mhz * (perf_pct / 100.0)
-
-        if "gpu_3d" in self._wildcard_counters:
+        if collect_gpu_fallback and "gpu_3d" in self._wildcard_counters:
             metrics.gpu_3d_util_pct = self._read_wildcard_sum("gpu_3d", clamp_100=True)
 
         return metrics

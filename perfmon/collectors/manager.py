@@ -75,6 +75,7 @@ class TelemetryCollectorManager:
             return
 
         self._demo = None
+        self._last_hwinfo_reprobe_ts = 0.0
         self._is_ryzen = is_amd_ryzen_cpu()
         self._sys = SystemCollector()
         self._gpu = NVMLGPUCollector()
@@ -148,13 +149,20 @@ class TelemetryCollectorManager:
         mono = time.monotonic()
         slow_due = (mono - self._last_slow_ts) >= (self.config.polling.slow_interval_ms / 1000.0) or self._last_slow_ts == 0.0
 
-        # Fast-changing metrics (skip psutil.cpu_freq when PDH/HWiNFO/LHM already supplies CPU clock)
-        pdh_m = self._pdh.collect()
-        has_better_clk = bool(
-            pdh_m.effective_cpu_mhz
-            or self._hwinfo.last_metrics.cpu_avg_clock_mhz
+        # Fast-changing metrics (skip PDH CPU clock/GPU wildcard and psutil.cpu_freq when better sources exist)
+        has_hw_or_lhm_clk = bool(
+            self._hwinfo.last_metrics.cpu_avg_clock_mhz
             or self._lhm.last_metrics.cpu_avg_clock_mhz
         )
+        has_better_gpu = bool(
+            self._gpu.active
+            or (self._lhm.active and self._lhm.last_metrics.gpu_load_pct is not None)
+        )
+        pdh_m = self._pdh.collect(
+            collect_cpu_clock=not has_hw_or_lhm_clk,
+            collect_gpu_fallback=not has_better_gpu,
+        )
+        has_better_clk = bool(pdh_m.effective_cpu_mhz or has_hw_or_lhm_clk)
         sys_fast = self._sys.collect_fast(collect_freq=not has_better_clk)
         gpu_fast = self._gpu.collect_fast()
         fps_snap = self._fps.collect()
@@ -164,19 +172,41 @@ class TelemetryCollectorManager:
             self._last_slow_ts = mono
             sys_slow = self._sys.collect_slow()
             gpu_slow = self._gpu.collect_slow()
-            hwinfo_m = self._hwinfo.collect()
+
+            lhm_has_full_cpu = bool(
+                self._lhm.active
+                and self._lhm.last_metrics.cpu_temp_c is not None
+                and self._lhm.last_metrics.cpu_per_core_temp_c
+            )
+            if (not self._is_ryzen) and lhm_has_full_cpu and not self._hwinfo.active:
+                if (mono - self._last_hwinfo_reprobe_ts) >= 15.0:
+                    self._last_hwinfo_reprobe_ts = mono
+                    hwinfo_m = self._hwinfo.collect()
+                else:
+                    hwinfo_m = self._hwinfo.last_metrics
+            else:
+                hwinfo_m = self._hwinfo.collect()
+
             if self._is_ryzen and self._hwinfo.active and self._gpu.active and not self._lhm.active:
                 lhm_m = self._lhm.last_metrics
             else:
                 if self._is_ryzen and self._hwinfo.active and self._gpu.active and self._lhm.active:
-                    # HWiNFO hot-connected on Ryzen -> shut down redundant auto-launched LHM polling
+                    # HWiNFO hot-connected on Ryzen -> shut down auto-launched LHM or skip redundant external poll
                     if getattr(self._lhm, "_spawned_proc", None) is not None:
                         self._lhm.close()
+                        lhm_m = self._lhm.last_metrics
+                    elif hwinfo_m.cpu_temp_c is not None:
                         lhm_m = self._lhm.last_metrics
                     else:
                         lhm_m = self._lhm.collect()
                 else:
                     lhm_m = self._lhm.collect()
+
+            if not self._gpu.active and self._lhm.active and lhm_m.gpu_load_pct is not None:
+                disable_fn = getattr(self._pdh, "disable_gpu_fallback", None)
+                if callable(disable_fn):
+                    disable_fn()
+
             # Keep status up-to-date (e.g. if RTSS, HWiNFO64, or auto-launched LHM hot-connects)
             self.status.fps_backend = self._fps.backend
             self.status.fps_detail = self._fps.detail

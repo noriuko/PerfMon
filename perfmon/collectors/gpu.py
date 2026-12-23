@@ -75,7 +75,6 @@ class NVMLGPUCollector:
 
         load_pct: Optional[float] = None
         clock_mhz: Optional[float] = None
-        mem_clock_mhz: Optional[float] = None
         thermal_flag = False
 
         try:
@@ -89,22 +88,23 @@ class NVMLGPUCollector:
         except Exception:
             pass
 
-        try:
-            mem_clock_mhz = float(pynvml.nvmlDeviceGetClockInfo(self._handle, pynvml.NVML_CLOCK_MEM))
-        except Exception:
-            pass
-
-        try:
-            reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle)
-            thermal_flag = bool(reasons & self._THERMAL_THROTTLE_MASK)
-        except Exception:
-            pass
+        # Skip throttle-reason query when the GPU is clearly cool and idle
+        cool_and_idle = (
+            load_pct is not None
+            and load_pct < 10.0
+            and (self._last_slow.gpu_temp_c is None or self._last_slow.gpu_temp_c < 70.0)
+        )
+        if not cool_and_idle:
+            try:
+                reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle)
+                thermal_flag = bool(reasons & self._THERMAL_THROTTLE_MASK)
+            except Exception:
+                pass
 
         return GPUFastMetrics(
             gpu_name=self.gpu_name,
             gpu_load_pct=load_pct,
             gpu_clock_mhz=clock_mhz,
-            gpu_mem_clock_mhz=mem_clock_mhz,
             gpu_thermal_throttle_flag=thermal_flag,
         )
 
@@ -114,8 +114,6 @@ class NVMLGPUCollector:
 
         temp_c: Optional[float] = None
         power_w: Optional[float] = None
-        vram_used_mb: Optional[float] = None
-        vram_total_mb: Optional[float] = None
 
         try:
             temp_c = float(pynvml.nvmlDeviceGetTemperature(self._handle, pynvml.NVML_TEMPERATURE_GPU))
@@ -128,18 +126,9 @@ class NVMLGPUCollector:
         except Exception:
             pass
 
-        try:
-            mem = pynvml.nvmlDeviceGetMemoryInfo(self._handle)
-            vram_used_mb = round(mem.used / (1024 * 1024), 1)
-            vram_total_mb = round(mem.total / (1024 * 1024), 1)
-        except Exception:
-            pass
-
         self._last_slow = GPUSlowMetrics(
             gpu_temp_c=temp_c,
             gpu_power_w=power_w,
-            gpu_vram_used_mb=vram_used_mb,
-            gpu_vram_total_mb=vram_total_mb,
         )
         return self._last_slow
 

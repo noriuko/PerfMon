@@ -61,19 +61,18 @@ class LagSpikeDetector:
         wall_ts = current.timestamp
         peak_ft = current.fps.max_frame_time_ms or current.fps.frame_time_ms
 
-        # Compute all rolling baselines in a single reverse pass over the ring buffer
-        base = buffer.baseline_stats(window_sec=10.0, exclude_latest=len(recent))
-        avg_ft = base.frame_time_ms
-
-        # Check whether a frame-time spike occurred (require established rolling baseline to avoid cold-start noise)
+        # Lazily compute rolling baselines only when a spike or HW anomaly candidate actually occurs
+        avg_ft: Optional[float] = None
         is_fps_spike = False
-        if peak_ft is not None and avg_ft is not None and avg_ft > 0:
-            is_fps_spike = (
-                peak_ft >= t.frame_time_abs_min_ms
-                and peak_ft >= avg_ft * t.frame_time_spike_multiplier
-            )
+        if peak_ft is not None:
+            if peak_ft >= t.frame_time_abs_min_ms:
+                avg_ft = buffer.baseline_frame_time_ms(window_sec=10.0, exclude_latest=len(recent))
+                if avg_ft is not None and avg_ft > 0:
+                    is_fps_spike = peak_ft >= avg_ft * t.frame_time_spike_multiplier
 
         if is_fps_spike:
+            base = buffer.baseline_stats(window_sec=10.0, exclude_latest=len(recent))
+            avg_ft = base.frame_time_ms
             matches = self._evaluate_all_patterns(base, recent, current, include_fps_dependent=True)
             if matches:
                 matches.sort(key=lambda m: m.priority, reverse=True)
@@ -142,6 +141,29 @@ class LagSpikeDetector:
 
         # Hardware-only anomaly checks (useful when no game/FPS feed is active)
         if self.enable_hw_only_alerts and peak_ft is None:
+            may_cpu_therm = any(
+                s.cpu_temp_c is not None
+                and s.cpu_clock_mhz is not None
+                and s.cpu_temp_c >= t.cpu_thermal_temp_c
+                and s.cpu_load_pct >= t.cpu_thermal_min_load_pct
+                for s in recent
+            )
+            may_gpu_therm = any(
+                s.gpu_thermal_throttle_flag
+                or (
+                    s.gpu_temp_c is not None
+                    and s.gpu_clock_mhz is not None
+                    and s.gpu_load_pct is not None
+                    and s.gpu_temp_c >= t.gpu_thermal_temp_c
+                    and s.gpu_load_pct >= t.gpu_thermal_min_load_pct
+                )
+                for s in recent
+            )
+            may_ram = any(s.ram_used_pct >= t.ram_high_pct for s in recent)
+            if not (may_cpu_therm or may_gpu_therm or may_ram):
+                return None
+
+            base = buffer.baseline_stats(window_sec=10.0, exclude_latest=len(recent))
             matches = self._evaluate_all_patterns(base, recent, current, include_fps_dependent=False)
             if matches:
                 matches.sort(key=lambda m: m.priority, reverse=True)

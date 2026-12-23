@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import re
 import struct
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -258,6 +259,8 @@ class HWiNFOCollector:
         self._view: Optional[int] = None
         self._region_size: int = 0
         self._last_poll_stamp: Optional[Tuple[int, int, int]] = None
+        self._last_probe_ts: float = 0.0
+        self._probe_interval_sec: float = 0.0
 
     def _close_mapping(self) -> None:
         k32 = self._kernel32
@@ -312,10 +315,17 @@ class HWiNFOCollector:
             self.active = False
             return self._last_metrics
 
+        now_mono = time.monotonic()
+        if not self.active and self._probe_interval_sec > 0.0:
+            if (now_mono - self._last_probe_ts) < self._probe_interval_sec:
+                return self._last_metrics
+
         if not self._ensure_mapping() or not self._view:
             self.active = False
             self._last_metrics = HWiNFOMetrics()
             self.detail = "HWiNFO shared memory not open"
+            self._last_probe_ts = now_mono
+            self._probe_interval_sec = 2.0 if self._probe_interval_sec <= 0.0 else min(10.0, self._probe_interval_sec * 2.0)
             return self._last_metrics
 
         try:
@@ -329,6 +339,8 @@ class HWiNFOCollector:
                 self.active = False
                 self._last_metrics = HWiNFOMetrics()
                 self.detail = "HWiNFO shared memory closed"
+                self._last_probe_ts = now_mono
+                self._probe_interval_sec = 2.0 if self._probe_interval_sec <= 0.0 else min(10.0, self._probe_interval_sec * 2.0)
                 return self._last_metrics
 
             # Skip full re-parse if HWiNFO hasn't updated its poll timestamp or table dimensions
@@ -362,6 +374,7 @@ class HWiNFOCollector:
                 return self._last_metrics
 
             self._last_poll_stamp = stamp
+            self._probe_interval_sec = 0.0
             self.active = True
             self._last_metrics = parsed
             valid_temps = sum(1 for v in parsed.cpu_per_core_temp_c if v is not None)

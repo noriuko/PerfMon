@@ -264,6 +264,18 @@ class PresentMonCSVParser:
         self.ready = True
         return True
 
+    def extract_app_fast(self, line: str) -> Optional[str]:
+        """Extract the Application column without splitting/parsing numeric fields."""
+        if not self.ready or self.col_app is None:
+            return None
+        if self.col_app == 0 and not line.startswith('"'):
+            comma = line.find(",")
+            return (line[:comma] if comma != -1 else line).strip() or None
+        row = _split_csv_fast(line)
+        if self.col_app < len(row):
+            return row[self.col_app].strip() or None
+        return None
+
     def parse_row_ext(
         self, line: str
     ) -> Optional[Tuple[Optional[str], Optional[int], float, Optional[float], Optional[float], bool]]:
@@ -404,20 +416,31 @@ class PresentMonCollector:
         self.active = False
         self.detail = "PresentMon.exe not found"
 
-    def start(self) -> bool:
-        if self.exe_path is None:
-            self.detail = "PresentMon.exe not found (optional — see tools/setup_externals.ps1)"
-            return False
-
+    def _build_command(self) -> List[str]:
+        assert self.exe_path is not None
         cmd = [
             str(self.exe_path),
             "--output_stdout",
             "--stop_existing_session",
             "--session_name",
             "PerfMonFPS",
+            "--no_console_stats",
+            "--no_track_display",
+            "--no_track_input",
         ]
         if self.target_process:
             cmd.extend(["--process_name", self.target_process])
+        else:
+            for app in sorted(self._ignored_apps):
+                cmd.extend(["--exclude", app])
+        return cmd
+
+    def start(self) -> bool:
+        if self.exe_path is None:
+            self.detail = "PresentMon.exe not found (optional — see tools/setup_externals.ps1)"
+            return False
+
+        cmd = self._build_command()
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
@@ -481,6 +504,20 @@ class PresentMonCollector:
                 if not parser.ready:
                     parser.parse_header(line)
                     continue
+
+                if parser.col_app is not None:
+                    fast_app = parser.extract_app_fast(line)
+                    fast_low = fast_app.lower() if fast_app else ""
+                    if target_lower:
+                        if not fast_low:
+                            continue
+                        if target_exact:
+                            if fast_low != target_lower:
+                                continue
+                        elif target_lower not in fast_low:
+                            continue
+                    elif fast_low in self._ignored_apps:
+                        continue
 
                 parsed = parser.parse_row_ext(line)
                 if parsed is None:
@@ -649,6 +686,7 @@ class RTSSCollector:
     def __init__(self, target_process: Optional[str] = None, sample_hz: float = 40.0) -> None:
         self.target_process = target_process
         self._sample_interval = 1.0 / max(10.0, sample_hz)
+        self._idle_interval = 0.25
         self._acc = FrameTimeAccumulator()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -661,6 +699,9 @@ class RTSSCollector:
         self._last_seen_by_pid: Dict[int, Tuple[int, int]] = {}
         self._fg_pid_cache: Optional[int] = None
         self._last_fg_check: float = 0.0
+        self._last_app_slot: Optional[int] = None
+        self._last_full_scan: float = 0.0
+        self._last_active_ts: float = 0.0
 
     def _ensure_mapping(self) -> bool:
         if os.name != "nt":
@@ -707,6 +748,36 @@ class RTSSCollector:
         self._p_map = None
         self._h_map = None
         self._map_size = 0
+        self._last_app_slot = None
+        self._last_full_scan = 0.0
+
+    def _read_rtss_slot(
+        self, p_map: int, map_sz: int, arr_offset: int, entry_size: int, idx: int, target_lower: Optional[str]
+    ) -> Optional[Tuple[int, str, int, float, int, int]]:
+        off = arr_offset + idx * entry_size
+        if off + 284 > map_sz:
+            return None
+        base = p_map + off
+        pid = ctypes.c_uint32.from_address(base).value
+        if pid == 0:
+            return None
+        _flags, time0, time1, frames, frame_time_us = struct.unpack_from(
+            "<5I", ctypes.string_at(base + 264, 20), 0
+        )
+        if frame_time_us == 0 and frames == 0:
+            return None
+        dt_ms = (time1 - time0) & 0xFFFFFFFF
+        avg_fps = (frames * 1000.0) / float(dt_ms) if (0 < dt_ms < 0x80000000 and frames > 0) else None
+        ft_ms = frame_time_us / 1000.0 if frame_time_us > 0 else (1000.0 / avg_fps if avg_fps else 0.0)
+        if not (0.2 <= ft_ms <= 5000.0):
+            return None
+
+        raw_name = ctypes.string_at(base + 4, 260).split(b"\x00", 1)[0]
+        full_name = raw_name.decode("mbcs", errors="ignore") if os.name == "nt" else raw_name.decode("utf-8", errors="ignore")
+        exe_name = os.path.basename(full_name) if full_name else f"PID {pid}"
+        if target_lower and target_lower not in exe_name.lower():
+            return None
+        return (time1, exe_name, pid, ft_ms, time1, frames)
 
     def _read_active_app_in_place(
         self, preferred_pid: Optional[int]
@@ -726,45 +797,45 @@ class RTSSCollector:
                 return None
 
             target_lower = self.target_process.strip().lower() if self.target_process else None
-            best: Optional[Tuple[int, int, str, int, float, int, int]] = None
+            now_mono = time.monotonic()
+
+            # Fast path: re-check the last active slot before scanning all arr_size entries
+            if (
+                self._last_app_slot is not None
+                and 0 <= self._last_app_slot < arr_size
+                and (now_mono - self._last_full_scan) < 0.5
+            ):
+                fast = self._read_rtss_slot(p_map, map_sz, arr_offset, entry_size, self._last_app_slot, target_lower)
+                if fast is not None:
+                    _t1, exe_name, pid, ft_ms, time1, frames = fast
+                    if not preferred_pid or pid == preferred_pid:
+                        return (exe_name, pid, ft_ms, time1, frames)
+
+            self._last_full_scan = now_mono
+            best: Optional[Tuple[int, int, str, int, float, int, int, int]] = None
 
             for idx in range(arr_size):
                 off = arr_offset + idx * entry_size
                 if off + 284 > map_sz:
                     break
-                base = p_map + off
-                pid = ctypes.c_uint32.from_address(base).value
-                if pid == 0:
+                entry = self._read_rtss_slot(p_map, map_sz, arr_offset, entry_size, idx, target_lower)
+                if entry is None:
                     continue
-                _flags, time0, time1, frames, frame_time_us = struct.unpack_from(
-                    "<5I", ctypes.string_at(base + 264, 20), 0
-                )
-                if frame_time_us == 0 and frames == 0:
-                    continue
-                dt_ms = (time1 - time0) & 0xFFFFFFFF
-                avg_fps = (frames * 1000.0) / float(dt_ms) if (0 < dt_ms < 0x80000000 and frames > 0) else None
-                ft_ms = frame_time_us / 1000.0 if frame_time_us > 0 else (1000.0 / avg_fps if avg_fps else 0.0)
-                if not (0.2 <= ft_ms <= 5000.0):
-                    continue
-
-                raw_name = ctypes.string_at(base + 4, 260).split(b"\x00", 1)[0]
-                full_name = raw_name.decode("mbcs", errors="ignore") if os.name == "nt" else raw_name.decode("utf-8", errors="ignore")
-                exe_name = os.path.basename(full_name) if full_name else f"PID {pid}"
-                if target_lower and target_lower not in exe_name.lower():
-                    continue
-
+                time1, exe_name, pid, ft_ms, _t1_dup, frames = entry
                 priority = 1 if (preferred_pid and pid == preferred_pid) else 0
                 if best is None:
-                    best = (priority, time1, exe_name, pid, ft_ms, time1, frames)
+                    best = (priority, time1, exe_name, pid, ft_ms, time1, frames, idx)
                 else:
                     b_pri, b_t1 = best[0], best[1]
                     newer = ((time1 - b_t1) & 0xFFFFFFFF) < 0x80000000 and time1 != b_t1
                     if priority > b_pri or (priority == b_pri and newer):
-                        best = (priority, time1, exe_name, pid, ft_ms, time1, frames)
+                        best = (priority, time1, exe_name, pid, ft_ms, time1, frames, idx)
 
             if best is None:
+                self._last_app_slot = None
                 return None
-            _, _, exe_name, pid, ft_ms, time1, frames = best
+            _, _, exe_name, pid, ft_ms, time1, frames, best_idx = best
+            self._last_app_slot = best_idx
             return (exe_name, pid, ft_ms, time1, frames)
         except Exception as exc:
             log_exception("RTSSCollector._read_active_app_in_place", exc)
@@ -810,12 +881,14 @@ class RTSSCollector:
                 prev = self._last_seen_by_pid.get(pid)
                 marker = (time1, frames)
                 if prev != marker:
+                    self._last_active_ts = now
                     self._last_seen_by_pid[pid] = marker
                     if len(self._last_seen_by_pid) > 64:
                         self._last_seen_by_pid.clear()
                         self._last_seen_by_pid[pid] = marker
                     self._acc.add_frame(ft_ms, process_name=exe_name, pid=pid, ts=now)
-            self._stop_event.wait(self._sample_interval)
+            wait_sec = self._sample_interval if (now - self._last_active_ts) < 2.0 else self._idle_interval
+            self._stop_event.wait(wait_sec)
 
     def snapshot(self) -> FPSSnapshot:
         return self._acc.snapshot(source="rtss")

@@ -230,11 +230,21 @@ class GPUStressGLWidget(QOpenGLWidget):
         self._loop_timer.stop()
 
     def _tick_frame(self) -> None:
-        if self._running and self.isVisible():
+        parent_win = self.window()
+        visible_active = (
+            self._running
+            and self.isVisible()
+            and not (parent_win is not None and parent_win.isMinimized())
+        )
+        if visible_active:
+            if self._loop_timer.interval() != 0:
+                self._loop_timer.setInterval(0)
             self.update()
         else:
-            # Don't count minimized pause time against GPU FPS
+            # Don't count minimized pause time against GPU FPS or busy-spin the Qt thread
             self._last_frame_mono = None
+            if self._running and self._loop_timer.interval() != 200:
+                self._loop_timer.setInterval(200)
 
     def initializeGL(self) -> None:
         try:

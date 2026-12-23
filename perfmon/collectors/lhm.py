@@ -185,24 +185,31 @@ def _ensure_lhm_headless_config(lhm_exe: Path, http_url: str, enable_gpu: bool =
         "fanControllerMenuItem": "false",
         "psuMenuItem": "false",
         "batteryMenuItem": "false",
+        "plotMenuItem": "false",
+        "logSensorsMenuItem": "false",
     }
 
     cfg_path = lhm_exe.parent / "LibreHardwareMonitor.config"
     existing: Dict[str, str] = {}
+    existing_text: Optional[str] = None
     if cfg_path.is_file():
         try:
-            tree = ET.parse(cfg_path)
-            root = tree.getroot()
+            existing_text = cfg_path.read_text(encoding="utf-8")
+            root = ET.fromstring(existing_text)
             app_settings = root.find("appSettings")
             if app_settings is not None:
                 for elem in app_settings.findall("add"):
                     k = elem.attrib.get("key")
                     v = elem.attrib.get("value")
                     if k is not None and v is not None:
+                        # Drop bloated sensor plot/history entries while keeping user settings
+                        if k.endswith("/values") or k.endswith("/plot"):
+                            continue
                         existing[k] = v
         except Exception as exc:
             log_warning("lhm.config", f"Resetting unreadable {cfg_path}: {exc}")
             existing = {}
+            existing_text = None
 
     existing.update(desired)
 
@@ -210,8 +217,11 @@ def _ensure_lhm_headless_config(lhm_exe: Path, http_url: str, enable_gpu: bool =
     for k, v in existing.items():
         lines.append(f"    <add key={quoteattr(str(k))} value={quoteattr(str(v))} />")
     lines.extend(["  </appSettings>", "</configuration>", ""])
+    rendered = "\n".join(lines)
+    if existing_text == rendered:
+        return
     try:
-        atomic_write_text(cfg_path, "\n".join(lines), encoding="utf-8")
+        atomic_write_text(cfg_path, rendered, encoding="utf-8")
     except Exception as exc:
         log_exception("_ensure_lhm_headless_config", exc)
 
@@ -550,6 +560,18 @@ class LibreHardwareMonitorCollector:
 
             if low in ("temperatures", "clocks", "load", "powers"):
                 category = low
+            elif has_children and low in (
+                "voltages",
+                "data",
+                "smalldata",
+                "factors",
+                "levels",
+                "throughput",
+                "fans",
+                "controls",
+                "timespans",
+            ):
+                return
 
             eff_cat = category
             if "/temperature/" in sensor_id:
@@ -561,8 +583,11 @@ class LibreHardwareMonitorCollector:
             elif "/power/" in sensor_id:
                 eff_cat = "powers"
 
-            value_str = str(node.get("Value", ""))
-            val = _parse_sensor_float(value_str)
+            if eff_cat and not has_children:
+                value_str = str(node.get("Value", ""))
+                val = _parse_sensor_float(value_str)
+            else:
+                val = None
             if val is not None and eff_cat and not has_children:
                 key = sensor_id if sensor_id else f"{text}#{seq_counter}"
                 if hw_kind == "cpu":

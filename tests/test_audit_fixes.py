@@ -457,8 +457,8 @@ class TestAuditFixes(unittest.TestCase):
                 # stress_results.json stays inside log_dir instead of escaping to log_dir.parent
                 self.assertEqual(app._stress_store.path.parent, Path(cfg.log_dir).resolve())
                 # Version indicator shown on both main Overview footer and Settings bottom
-                self.assertIn("3.2.0", app._version_footer_lbl.text())
-                self.assertIn("3.2.0", app._settings_version_lbl.text())
+                self.assertIn("3.3.0", app._version_footer_lbl.text())
+                self.assertIn("3.3.0", app._settings_version_lbl.text())
                 self.assertFalse(app.config.recording.audio_alerts)
 
                 app._apply_and_save_settings()

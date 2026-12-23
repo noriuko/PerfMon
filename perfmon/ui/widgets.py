@@ -638,7 +638,8 @@ class CozyTelemetryChart(QWidget):
         self._samples = list(samples)
         self._spike_timestamps = list(spike_timestamps)
         self._ft_threshold_ms = ft_threshold_ms
-        self.update()
+        if self.isVisible():
+            self.update()
 
     @staticmethod
     def _smooth_path(points: List[QPointF]) -> QPainterPath:

@@ -77,7 +77,7 @@ from ..core.stress import (
     StressTestConfig,
 )
 from ..models import Severity, SpikeEvent, TelemetrySample
-from .dpi import apply_modern_window_chrome, enable_dpi_awareness
+from .dpi import apply_modern_window_chrome, enable_dpi_awareness, is_window_occluded
 from .hotkey import GlobalHotkeyManager, parse_hotkey_string, play_recording_audio_cue
 from .hud import InGameOverlayWindow, clamp_to_visible_screens
 from .rtss_osd import RTSSOverlayController
@@ -237,6 +237,8 @@ class PerformanceMonitorApp:
 
         self._queue: "queue.Queue[Tuple[TelemetrySample, Optional[SpikeEvent]]]" = queue.Queue(maxsize=32)
         self._stop_event = threading.Event()
+        self._unpaused_event = threading.Event()
+        self._unpaused_event.set()
         self._paused = False
         self._worker: Optional[_TelemetryWorker] = None
         self._orphan_workers: List[Tuple[_TelemetryWorker, Optional[TelemetryCollectorManager]]] = []
@@ -247,8 +249,14 @@ class PerformanceMonitorApp:
         self._recent_events: Deque[SpikeEvent] = deque(maxlen=60)
         self._spike_count: int = 0
         self._last_spike_severity: Optional[Severity] = None
-        self._label_cache: "weakref.WeakKeyDictionary[QLabel, Tuple[str, str]]" = weakref.WeakKeyDictionary()
-        self._pill_cache: "weakref.WeakKeyDictionary[QLabel, Tuple[str, str, str]]" = weakref.WeakKeyDictionary()
+        self._label_text_cache: "weakref.WeakKeyDictionary[QLabel, str]" = weakref.WeakKeyDictionary()
+        self._label_style_cache: "weakref.WeakKeyDictionary[QLabel, str]" = weakref.WeakKeyDictionary()
+        self._pill_style_cache: "weakref.WeakKeyDictionary[QLabel, Tuple[str, str]]" = weakref.WeakKeyDictionary()
+        self._tooltip_cache: "weakref.WeakKeyDictionary[QWidget, str]" = weakref.WeakKeyDictionary()
+        self._last_occluded_check_ts: float = 0.0
+        self._cached_main_visible: bool = True
+        self._was_main_window_hidden: bool = False
+        self._last_graph_render_ts: float = 0.0
         self._header_state_cache: Optional[Tuple] = None
         self._tray_icon: Optional[QSystemTrayIcon] = None
 
@@ -502,8 +510,10 @@ class PerformanceMonitorApp:
         self._update_rtss_status_label()
         self._update_record_hotkey_status_label()
 
-        self._label_cache.clear()
-        self._pill_cache.clear()
+        self._label_text_cache.clear()
+        self._label_style_cache.clear()
+        self._pill_style_cache.clear()
+        self._tooltip_cache.clear()
         self._header_state_cache = None
         self._refresh_header_state()
         self._update_status_footer()
@@ -2651,9 +2661,11 @@ class PerformanceMonitorApp:
     def _toggle_pause(self) -> None:
         if not self._paused:
             self._paused = True
+            self._unpaused_event.clear()
             self._paused_started_mono = time.monotonic()
         else:
             self._paused = False
+            self._unpaused_event.set()
             if self._paused_started_mono is not None:
                 paused_dur = max(0.0, time.monotonic() - self._paused_started_mono)
                 self._paused_started_mono = None
@@ -2862,14 +2874,19 @@ class PerformanceMonitorApp:
         self._update_status_footer()
 
         self._stop_event = threading.Event()
+        if not self._paused:
+            self._unpaused_event.set()
+        else:
+            self._unpaused_event.clear()
         stop_ev = self._stop_event
+        unpaused_ev = self._unpaused_event
         collector = self._collector
         buf = self._buffer
         det = self._detector
         poll_interval_fn = lambda: max(0.1, self.config.polling.fast_interval_ms / 1000.0)
 
         self._worker = _TelemetryWorker(
-            lambda emit_fn: self._poll_loop(stop_ev, collector, buf, det, poll_interval_fn, emit_fn),
+            lambda emit_fn: self._poll_loop(stop_ev, unpaused_ev, collector, buf, det, poll_interval_fn, emit_fn),
             parent=self.window,
         )
         self._worker.sampleReady.connect(self._on_sample_ready, Qt.ConnectionType.QueuedConnection)
@@ -2877,6 +2894,7 @@ class PerformanceMonitorApp:
 
     def _stop_collector(self) -> None:
         self._stop_event.set()
+        self._unpaused_event.set()
         worker = self._worker
         collector = self._collector
         self._worker = None
@@ -2898,6 +2916,7 @@ class PerformanceMonitorApp:
     def _poll_loop(
         self,
         stop_ev: threading.Event,
+        unpaused_ev: threading.Event,
         collector: TelemetryCollectorManager,
         buf: TelemetryRingBuffer,
         det: LagSpikeDetector,
@@ -2905,10 +2924,10 @@ class PerformanceMonitorApp:
         emit_fn: Callable[[], None],
     ) -> None:
         while not stop_ev.is_set():
-            interval = interval_fn()
             if self._paused:
-                stop_ev.wait(0.15)
+                unpaused_ev.wait()
                 continue
+            interval = interval_fn()
 
             t0 = time.monotonic()
             try:
@@ -2949,15 +2968,47 @@ class PerformanceMonitorApp:
         if self._drain_timer.isActive():
             self._drain_queue()
 
+    def _is_main_window_visible(self) -> bool:
+        if self.window.isMinimized() or not self.window.isVisible():
+            self._cached_main_visible = False
+            return False
+        if self.window.isActiveWindow():
+            self._cached_main_visible = True
+            return True
+        now = time.monotonic()
+        if (now - self._last_occluded_check_ts) >= 0.5:
+            self._last_occluded_check_ts = now
+            self._cached_main_visible = not is_window_occluded(self.window)
+        return self._cached_main_visible
+
     def _on_ui_heartbeat(self) -> None:
-        """Low-frequency 1 Hz UI housekeeping for countdown ticks & hotkey status."""
+        """Low-frequency 1 Hz UI housekeeping for countdown ticks & visibility refresh."""
         with self._record_lock:
             is_rec = self._recorder.recording
         if is_rec:
             self._refresh_header_state()
-        if not self.window.isMinimized() and self._active_page == "settings":
+        visible = self._is_main_window_visible()
+        if visible and self._was_main_window_hidden and self._last_sample is not None:
+            self._was_main_window_hidden = False
+            self._render_active_page(self._last_sample, force_graph=True)
+        elif visible and self._active_page == "settings":
             self._update_record_hotkey_status_label()
             self._update_rtss_status_label()
+
+    def _render_active_page(self, sample: TelemetrySample, force_graph: bool = False) -> None:
+        if self._active_page == "overview":
+            self._render_kpis(sample)
+            if self.config.ui.show_graph:
+                now = time.monotonic()
+                if force_graph or self.window.isActiveWindow() or (now - self._last_graph_render_ts) >= 0.5:
+                    self._last_graph_render_ts = now
+                    self._render_graph()
+            self._update_status_footer()
+        elif self._active_page == "full":
+            self._render_full_view(sample)
+        elif self._active_page == "settings":
+            self._update_rtss_status_label()
+            self._update_record_hotkey_status_label()
 
     def _drain_queue(self) -> None:
         latest_sample: Optional[TelemetrySample] = None
@@ -2980,17 +3031,12 @@ class PerformanceMonitorApp:
                 self.rtss_osd.update_sample(latest_sample)
             else:
                 self.overlay.update_sample(latest_sample)
-            if not self.window.isMinimized():
-                if self._active_page == "overview":
-                    self._render_kpis(latest_sample)
-                    if self.config.ui.show_graph:
-                        self._render_graph()
-                    self._update_status_footer()
-                elif self._active_page == "full":
-                    self._render_full_view(latest_sample)
-                elif self._active_page == "settings":
-                    self._update_rtss_status_label()
-                    self._update_record_hotkey_status_label()
+            if self._is_main_window_visible():
+                was_hidden = self._was_main_window_hidden
+                self._was_main_window_hidden = False
+                self._render_active_page(latest_sample, force_graph=was_hidden)
+            else:
+                self._was_main_window_hidden = True
 
         for ev in new_events:
             self._handle_spike_event(ev)
@@ -3010,23 +3056,28 @@ class PerformanceMonitorApp:
             self._finalize_recording_summary(completed)
 
     def _set_lbl(self, widget: QLabel, text: str, fg: Optional[str] = None) -> None:
-        prev = self._label_cache.get(widget)
-        new_fg = fg if fg is not None else (prev[1] if prev else "")
-        if prev == (text, new_fg):
-            return
-        self._label_cache[widget] = (text, new_fg)
-        widget.setText(text)
-        if fg is not None:
+        if self._label_text_cache.get(widget) != text:
+            self._label_text_cache[widget] = text
+            widget.setText(text)
+        if fg is not None and self._label_style_cache.get(widget) != fg:
+            self._label_style_cache[widget] = fg
             widget.setStyleSheet(f"color: {fg}; background: transparent;")
 
     def _set_pill(self, widget: QLabel, text: str, bg: str, fg: str) -> None:
-        if self._pill_cache.get(widget) == (text, bg, fg):
-            return
-        self._pill_cache[widget] = (text, bg, fg)
-        widget.setText(text)
-        widget.setStyleSheet(
-            f"background-color: {bg}; color: {fg}; border-radius: 9px; padding: 2px 8px;"
-        )
+        if self._label_text_cache.get(widget) != text:
+            self._label_text_cache[widget] = text
+            widget.setText(text)
+        style_key = (bg, fg)
+        if self._pill_style_cache.get(widget) != style_key:
+            self._pill_style_cache[widget] = style_key
+            widget.setStyleSheet(
+                f"background-color: {bg}; color: {fg}; border-radius: 9px; padding: 2px 8px;"
+            )
+
+    def _set_tooltip(self, widget: QWidget, tip: str) -> None:
+        if self._tooltip_cache.get(widget) != tip:
+            self._tooltip_cache[widget] = tip
+            widget.setToolTip(tip)
 
     def _thermal_pill(self, temp_c: Optional[float], warn: float, crit: float, missing_txt: str = "N/A") -> Tuple[str, str, str]:
         t = self._theme
@@ -3120,13 +3171,14 @@ class PerformanceMonitorApp:
                 self._set_lbl(cpu_k.sub2_lbl, f"AVG · MAX {s.cpu_max_clock_mhz / 1000.0:.2f}", t.text_muted)
             else:
                 self._set_lbl(cpu_k.sub2_lbl, f"MAX · AVG {avg_core_mhz / 1000.0:.2f}", t.text_muted)
-            cpu_k.sub2_val.setToolTip(
+            self._set_tooltip(
+                cpu_k.sub2_val,
                 f"Highest core: {s.cpu_max_clock_mhz / 1000.0:.2f} GHz\n"
-                f"All-core avg: {avg_core_mhz / 1000.0:.2f} GHz"
+                f"All-core avg: {avg_core_mhz / 1000.0:.2f} GHz",
             )
         else:
             self._set_lbl(cpu_k.sub2_lbl, "CLOCK", t.text_muted)
-            cpu_k.sub2_val.setToolTip("")
+            self._set_tooltip(cpu_k.sub2_val, "")
 
         # 3. GPU Card (Hero: Temperature °C | Pill: Cool/Warm/Hot | Sub: USAGE & CLOCK/POWER)
         gpu_k = self._gpu_kpi
@@ -3370,6 +3422,8 @@ class PerformanceMonitorApp:
             self._recorder.start(duration_seconds=duration_seconds, label=label)
         if self._paused:
             self._paused = False
+            self._unpaused_event.set()
+            self._paused_started_mono = None
         self._refresh_header_state()
 
     def stop_recording(self) -> Optional[RecordingSummary]:

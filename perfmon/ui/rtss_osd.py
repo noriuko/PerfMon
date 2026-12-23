@@ -386,6 +386,10 @@ class RTSSOverlayController:
         self._active_event_ts: float = 0.0
         self._last_hook_poll_mono: float = 0.0
         self._kernel32 = None
+        self._h_map = None
+        self._p_map: Optional[int] = None
+        self._map_size: int = 0
+        self._cached_slot_offset: Optional[int] = None
 
     @property
     def is_enabled(self) -> bool:
@@ -404,17 +408,84 @@ class RTSSOverlayController:
             self._kernel32 = create_shm_kernel32()
         return self._kernel32
 
-    def _is_rtss_running(self) -> bool:
-        if self._is_shm_available_fn is not None:
-            return self._is_shm_available_fn()
+    def _close_mapping(self) -> None:
+        k32 = self._kernel32
+        if k32 is not None:
+            if self._p_map:
+                try:
+                    k32.UnmapViewOfFile(self._p_map)
+                except Exception:
+                    pass
+            if self._h_map:
+                try:
+                    k32.CloseHandle(self._h_map)
+                except Exception:
+                    pass
+        self._p_map = None
+        self._h_map = None
+        self._map_size = 0
+        self._cached_slot_offset = None
+
+    def _ensure_mapping(self) -> bool:
         k32 = self._get_kernel32()
         if k32 is None:
             return False
-        h_map = k32.OpenFileMappingW(FILE_MAP_READ, False, "RTSSSharedMemoryV2")
+        if self._h_map and self._p_map:
+            return True
+        self._last_win32_err = 0
+        h_map = k32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, False, "RTSSSharedMemoryV2")
         if not h_map:
+            self._last_win32_err = ctypes.get_last_error()
             return False
-        k32.CloseHandle(h_map)
+        p_map = k32.MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, 0)
+        if not p_map:
+            self._last_win32_err = ctypes.get_last_error()
+            k32.CloseHandle(h_map)
+            return False
+        region_sz = get_mapped_region_size(k32, p_map)
+        if region_sz < 40:
+            k32.UnmapViewOfFile(p_map)
+            k32.CloseHandle(h_map)
+            return False
+        self._h_map = h_map
+        self._p_map = p_map
+        self._map_size = region_sz
+        self._cached_slot_offset = None
         return True
+
+    def _is_rtss_running(self) -> bool:
+        if self._is_shm_available_fn is not None:
+            return self._is_shm_available_fn()
+        if self._spawned_proc is not None:
+            poll_fn = getattr(self._spawned_proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                self._close_mapping()
+                return False
+        if self._h_map and self._p_map:
+            try:
+                if ctypes.c_uint32.from_address(self._p_map).value == RTSS_SIGNATURE:
+                    return True
+            except Exception:
+                pass
+            self._close_mapping()
+            return False
+        if self._ensure_mapping():
+            try:
+                if ctypes.c_uint32.from_address(self._p_map).value == RTSS_SIGNATURE:
+                    return True
+            except Exception:
+                pass
+            self._close_mapping()
+            return False
+        # Preserve err=5 detection when RTSS runs elevated and FILE_MAP_ALL_ACCESS is denied
+        if self._last_win32_err == 5:
+            k32 = self._get_kernel32()
+            if k32 is not None:
+                h_ro = k32.OpenFileMappingW(FILE_MAP_READ, False, "RTSSSharedMemoryV2")
+                if h_ro:
+                    k32.CloseHandle(h_ro)
+                    return True
+        return False
 
     @staticmethod
     def _scan_hooked_3d_app(p_map: int, hdr_vals: tuple, region_sz: int) -> Optional[str]:
@@ -445,6 +516,14 @@ class RTSSOverlayController:
     def _poll_hooked_3d_app(self) -> Optional[str]:
         if self._hooked_app_fn is not None:
             return self._hooked_app_fn()
+        if self._h_map and self._p_map and self._map_size >= 36:
+            try:
+                hdr_vals = struct.unpack_from("<9I", ctypes.string_at(self._p_map, 36), 0)
+                if hdr_vals[0] == RTSS_SIGNATURE and hdr_vals[1] >= 0x00020000:
+                    return self._scan_hooked_3d_app(self._p_map, hdr_vals, self._map_size)
+            except Exception:
+                self._close_mapping()
+                return None
         k32 = self._get_kernel32()
         if k32 is None:
             return None
@@ -471,102 +550,164 @@ class RTSSOverlayController:
             k32.CloseHandle(h_map)
 
     def _write_osd_direct(self, text: str) -> bool:
-        k32 = self._get_kernel32()
-        if k32 is None:
-            return False
-        self._last_win32_err = 0
-        h_map = k32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, False, "RTSSSharedMemoryV2")
-        if not h_map:
-            self._last_win32_err = ctypes.get_last_error()
+        if not self._ensure_mapping() or not self._p_map:
             return False
         try:
-            p_map = k32.MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, 0)
-            if not p_map:
-                self._last_win32_err = ctypes.get_last_error()
+            p_map = self._p_map
+            region_sz = self._map_size
+            hdr_vals = struct.unpack_from("<9Ii", ctypes.string_at(p_map, 40), 0)
+            (
+                sig,
+                ver,
+                _app_entry_sz,
+                _app_arr_off,
+                _app_arr_sz,
+                osd_entry_sz,
+                osd_arr_off,
+                osd_arr_sz,
+                _osd_frame,
+                _dw_busy,
+            ) = hdr_vals
+
+            if sig != RTSS_SIGNATURE or ver < 0x00020000:
+                self._close_mapping()
                 return False
-            try:
-                region_sz = get_mapped_region_size(k32, p_map)
-                if region_sz < 40:
-                    return False
-                hdr_vals = struct.unpack_from("<9Ii", ctypes.string_at(p_map, 40), 0)
-                (
-                    sig,
-                    ver,
-                    _app_entry_sz,
-                    _app_arr_off,
-                    _app_arr_sz,
-                    osd_entry_sz,
-                    osd_arr_off,
-                    osd_arr_sz,
-                    _osd_frame,
-                    _dw_busy,
-                ) = hdr_vals
+            if osd_arr_off < 36 or osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
+                return False
+            if osd_arr_off + osd_arr_sz * osd_entry_sz > region_sz:
+                return False
 
-                if sig != RTSS_SIGNATURE or ver < 0x00020000:
-                    return False
-                if osd_arr_off < 36 or osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
-                    return False
-                if osd_arr_off + osd_arr_sz * osd_entry_sz > region_sz:
-                    return False
+            owner_clean = RTSS_OSD_OWNER
+            owner_padded = (owner_clean + b"\x00" * 256)[:256]
 
-                owner_clean = RTSS_OSD_OWNER
-                owner_padded = (owner_clean + b"\x00" * 256)[:256]
+            target_base: Optional[int] = None
+            cached_off = self._cached_slot_offset
+            if cached_off is not None and (cached_off + osd_entry_sz) <= region_sz:
+                cand_base = p_map + cached_off
+                cand_owner = ctypes.string_at(cand_base + 256, 256).split(b"\x00", 1)[0]
+                if cand_owner == owner_clean:
+                    target_base = cand_base
 
-                target_base: Optional[int] = None
+            if target_base is None:
                 first_free_base: Optional[int] = None
-
+                first_free_off: Optional[int] = None
                 # Scan slots 1 .. osd_arr_sz - 1 (slot 0 reserved for primary OSD clients)
                 for idx in range(1, osd_arr_sz):
-                    slot_base = p_map + osd_arr_off + idx * osd_entry_sz
+                    slot_off = osd_arr_off + idx * osd_entry_sz
+                    slot_base = p_map + slot_off
                     slot_owner = ctypes.string_at(slot_base + 256, 256).split(b"\x00", 1)[0]
                     if slot_owner == owner_clean:
                         target_base = slot_base
+                        self._cached_slot_offset = slot_off
                         break
                     if not slot_owner and first_free_base is None:
                         first_free_base = slot_base
+                        first_free_off = slot_off
 
                 if target_base is None:
                     target_base = first_free_base
-                if target_base is None:
+                    self._cached_slot_offset = first_free_off
+
+            if target_base is None:
+                return False
+
+            use_dw_busy = ver >= 0x0002000E
+            if use_dw_busy:
+                busy_ptr = ctypes.c_int32.from_address(p_map + 36)
+                if busy_ptr.value & 1:
                     return False
+                busy_ptr.value = 1
 
-                use_dw_busy = ver >= 0x0002000E
-                if use_dw_busy:
-                    busy_ptr = ctypes.c_int32.from_address(p_map + 36)
-                    if busy_ptr.value & 1:
-                        return False
-                    busy_ptr.value = 1
+            try:
+                # Claim slot by writing szOSDOwner (256 bytes)
+                ctypes.memmove(target_base + 256, owner_padded, 256)
 
-                try:
-                    # Claim slot by writing szOSDOwner (256 bytes)
-                    ctypes.memmove(target_base + 256, owner_padded, 256)
-
-                    if ver >= 0x00020007 and osd_entry_sz >= 512 + 4096:
-                        ctypes.memset(target_base, 0, 256)
-                        encoded = _encode_rtss_text(text, 4096)
-                        buf_4k = (encoded + b"\x00" * 4096)[:4096]
-                        ctypes.memmove(target_base + 512, buf_4k, 4096)
-                    else:
-                        encoded = _encode_rtss_text(text, 256)
-                        buf_256 = (encoded + b"\x00" * 256)[:256]
-                        ctypes.memmove(target_base, buf_256, 256)
-                    # Re-read current dwOSDFrame while holding dwBusy so concurrent updates aren't clobbered
-                    frame_ptr = ctypes.c_uint32.from_address(p_map + 32)
-                    frame_ptr.value = (frame_ptr.value + 1) & 0xFFFFFFFF
-                finally:
-                    if use_dw_busy:
-                        ctypes.c_int32.from_address(p_map + 36).value = 0
-
-                self.hooked_app = self._scan_hooked_3d_app(p_map, hdr_vals, region_sz)
-                return True
+                if ver >= 0x00020007 and osd_entry_sz >= 512 + 4096:
+                    ctypes.memset(target_base, 0, 256)
+                    encoded = _encode_rtss_text(text, 4096)
+                    buf_4k = (encoded + b"\x00" * 4096)[:4096]
+                    ctypes.memmove(target_base + 512, buf_4k, 4096)
+                else:
+                    encoded = _encode_rtss_text(text, 256)
+                    buf_256 = (encoded + b"\x00" * 256)[:256]
+                    ctypes.memmove(target_base, buf_256, 256)
+                # Re-read current dwOSDFrame while holding dwBusy so concurrent updates aren't clobbered
+                frame_ptr = ctypes.c_uint32.from_address(p_map + 32)
+                frame_ptr.value = (frame_ptr.value + 1) & 0xFFFFFFFF
             finally:
-                k32.UnmapViewOfFile(p_map)
+                if use_dw_busy:
+                    ctypes.c_int32.from_address(p_map + 36).value = 0
+
+            now_mono = time.monotonic()
+            if (now_mono - self._last_hook_poll_mono) >= 2.0:
+                self._last_hook_poll_mono = now_mono
+                self.hooked_app = self._scan_hooked_3d_app(p_map, hdr_vals, region_sz)
+            return True
         except Exception:
+            self._close_mapping()
             return False
+
+    def _release_osd_in_view(self, p_map: int, region_sz: int) -> bool:
+        if region_sz < 40:
+            return False
+        (
+            sig,
+            ver,
+            _app_entry_sz,
+            _app_arr_off,
+            _app_arr_sz,
+            osd_entry_sz,
+            osd_arr_off,
+            osd_arr_sz,
+            _osd_frame,
+        ) = struct.unpack_from("<9I", ctypes.string_at(p_map, 36), 0)
+
+        if sig != RTSS_SIGNATURE or ver < 0x00020000:
+            return False
+        if osd_arr_off < 36 or osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
+            return False
+        if osd_arr_off + osd_arr_sz * osd_entry_sz > region_sz:
+            return False
+
+        use_dw_busy = ver >= 0x0002000E
+        acquired = False
+        if use_dw_busy:
+            busy_ptr = ctypes.c_int32.from_address(p_map + 36)
+            for _ in range(10):
+                if not (busy_ptr.value & 1):
+                    busy_ptr.value = 1
+                    acquired = True
+                    break
+                time.sleep(0.002)
+            if not acquired:
+                return False
+
+        released = False
+        try:
+            for idx in range(1, osd_arr_sz):
+                slot_base = p_map + osd_arr_off + idx * osd_entry_sz
+                slot_owner = ctypes.string_at(slot_base + 256, 256).split(b"\x00", 1)[0]
+                if slot_owner == RTSS_OSD_OWNER:
+                    ctypes.memset(slot_base, 0, 512)
+                    if ver >= 0x00020007 and osd_entry_sz >= 512 + 4096:
+                        ctypes.memset(slot_base + 512, 0, 4096)
+                    released = True
+
+            if released:
+                frame_ptr = ctypes.c_uint32.from_address(p_map + 32)
+                frame_ptr.value = (frame_ptr.value + 1) & 0xFFFFFFFF
         finally:
-            k32.CloseHandle(h_map)
+            if use_dw_busy and acquired:
+                ctypes.c_int32.from_address(p_map + 36).value = 0
+        return released
 
     def _release_osd_direct(self) -> bool:
+        if self._h_map and self._p_map:
+            try:
+                return self._release_osd_in_view(self._p_map, self._map_size)
+            except Exception:
+                self._close_mapping()
+                return False
         k32 = self._get_kernel32()
         if k32 is None:
             return False
@@ -579,58 +720,7 @@ class RTSSOverlayController:
                 return False
             try:
                 region_sz = get_mapped_region_size(k32, p_map)
-                if region_sz < 40:
-                    return False
-                (
-                    sig,
-                    ver,
-                    _app_entry_sz,
-                    _app_arr_off,
-                    _app_arr_sz,
-                    osd_entry_sz,
-                    osd_arr_off,
-                    osd_arr_sz,
-                    _osd_frame,
-                ) = struct.unpack_from("<9I", ctypes.string_at(p_map, 36), 0)
-
-                if sig != RTSS_SIGNATURE or ver < 0x00020000:
-                    return False
-                if osd_arr_off < 36 or osd_entry_sz < 512 or osd_arr_sz < 2 or osd_arr_sz > 256:
-                    return False
-                if osd_arr_off + osd_arr_sz * osd_entry_sz > region_sz:
-                    return False
-
-                use_dw_busy = ver >= 0x0002000E
-                acquired = False
-                if use_dw_busy:
-                    busy_ptr = ctypes.c_int32.from_address(p_map + 36)
-                    for _ in range(10):
-                        if not (busy_ptr.value & 1):
-                            busy_ptr.value = 1
-                            acquired = True
-                            break
-                        time.sleep(0.002)
-                    if not acquired:
-                        return False
-
-                released = False
-                try:
-                    for idx in range(1, osd_arr_sz):
-                        slot_base = p_map + osd_arr_off + idx * osd_entry_sz
-                        slot_owner = ctypes.string_at(slot_base + 256, 256).split(b"\x00", 1)[0]
-                        if slot_owner == RTSS_OSD_OWNER:
-                            ctypes.memset(slot_base, 0, 512)
-                            if ver >= 0x00020007 and osd_entry_sz >= 512 + 4096:
-                                ctypes.memset(slot_base + 512, 0, 4096)
-                            released = True
-
-                    if released:
-                        frame_ptr = ctypes.c_uint32.from_address(p_map + 32)
-                        frame_ptr.value = (frame_ptr.value + 1) & 0xFFFFFFFF
-                finally:
-                    if use_dw_busy and acquired:
-                        ctypes.c_int32.from_address(p_map + 36).value = 0
-                return released
+                return self._release_osd_in_view(p_map, region_sz)
             finally:
                 k32.UnmapViewOfFile(p_map)
         except Exception:
@@ -727,6 +817,9 @@ class RTSSOverlayController:
 
         if was_active:
             self._release_osd()
+
+        # Always close our cached section handle BEFORE terminating spawned RTSS
+        self._close_mapping()
 
         if self._we_started_rtss and self._spawned_proc is not None:
             self._terminate_spawned_rtss(self._spawned_proc)

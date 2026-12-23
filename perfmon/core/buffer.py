@@ -102,6 +102,14 @@ class TelemetryRingBuffer:
         out.reverse()
         return out
 
+    def baseline_frame_time_ms(self, window_sec: float = 10.0, exclude_latest: int = 2) -> Optional[float]:
+        """Compute only the spike-resistant rolling baseline frame time (fast path)."""
+        pool = self.baseline(window_sec, exclude_latest)
+        if not pool:
+            return None
+        fts = [s.fps.frame_time_ms for s in pool if s.fps.frame_time_ms is not None and s.fps.frame_time_ms > 0]
+        return _robust_median_mean(fts, prefer_high_tail=False)
+
     def baseline_stats(self, window_sec: float = 10.0, exclude_latest: int = 2) -> BaselineStats:
         """Compute all rolling baseline metrics in a single reverse pass (spike-resistant)."""
         pool = self.baseline(window_sec, exclude_latest)

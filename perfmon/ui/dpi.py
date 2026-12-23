@@ -20,10 +20,13 @@ SWP_FRAMECHANGED = 0x0020
 SWP_NOACTIVATE = 0x0010
 
 # DWM attributes (Windows 10/11)
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWA_BORDER_COLOR = 34
 DWMWA_CAPTION_COLOR = 35
+GW_HWNDPREV = 3
 
 DWMWCP_DEFAULT = 0
 DWMWCP_DONOTROUND = 1
@@ -155,3 +158,53 @@ def configure_overlay_win32_style(
         )
     except Exception:
         pass
+
+
+def is_window_occluded(window) -> bool:
+    """Return True if `window` is hidden, minimized, or fully covered by another opaque window."""
+    if os.name != "nt":
+        return False
+    try:
+        if window.isMinimized() or not window.isVisible():
+            return True
+        if window.isActiveWindow():
+            return False
+
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        our_hwnd = _get_top_hwnd(window)
+
+        def _get_rect(h: int) -> wintypes.RECT:
+            rc = wintypes.RECT()
+            res = dwmapi.DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rc), ctypes.sizeof(rc))
+            if res != 0:
+                user32.GetWindowRect(h, ctypes.byref(rc))
+            return rc
+
+        our_rect = _get_rect(our_hwnd)
+        if our_rect.right <= our_rect.left or our_rect.bottom <= our_rect.top:
+            return True
+
+        tol = 2
+        hwnd = user32.GetWindow(our_hwnd, GW_HWNDPREV)
+        steps = 0
+        while hwnd and steps < 64:
+            steps += 1
+            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                if not (exstyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)):
+                    cloaked = ctypes.c_int(0)
+                    dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                    if cloaked.value == 0:
+                        other = _get_rect(hwnd)
+                        if (
+                            other.left <= our_rect.left + tol
+                            and other.top <= our_rect.top + tol
+                            and other.right >= our_rect.right - tol
+                            and other.bottom >= our_rect.bottom - tol
+                        ):
+                            return True
+            hwnd = user32.GetWindow(hwnd, GW_HWNDPREV)
+    except Exception:
+        return False
+    return False
